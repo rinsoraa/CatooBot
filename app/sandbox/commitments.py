@@ -170,12 +170,38 @@ def _hour_value(text: str) -> int | None:
     return total
 
 
+def _day_offset(hint: str) -> int | None:
+    """Explicit day-word offset: 今天=0 / 明天=1 / 后天=2 / 大后天=3 / N天后=N.
+
+    ``大后天`` is tested before ``后天`` (it contains it). Returns None when no
+    day word is present, so the caller can fall back to a weekday or refuse.
+    """
+    if "大后天" in hint:
+        return 3
+    if "后天" in hint:
+        return 2
+    if "明天" in hint or "明早" in hint or "明晚" in hint:
+        return 1
+    if "今天" in hint:
+        return 0
+    nday = re.search(r"(\d+)\s*天后", hint)
+    if nday:
+        return int(nday.group(1))
+    return None
+
+
 def parse_time_hint(text: str, *, now: float) -> TimeWindow | None:
     """Extract an explicit *future* arrangement from a message (§13).
 
     Handles the small, closed vocabulary the character actually meets —
-    今晚/明晚/明天/周六/N点/N分钟后/HH:MM — and returns None for anything else.
-    No guessing: an unreadable hint means "do not create a commitment" (§36).
+    今晚/明晚/明天/后天/大后天/N天后/周X/N点/N分钟后/HH:MM — and returns None for
+    anything else. No guessing: an unreadable hint means "do not create a
+    commitment" (§36).
+
+    R-34: a day word ("明天/后天/周X") must never swallow an explicit clock time,
+    and a day word that cannot be resolved is refused instead of silently landing
+    on *today*. The clock time is the most precise signal, so it is parsed first
+    and then placed on the resolved day.
     """
     hint = (text or "").strip()
     if not hint:
@@ -199,70 +225,88 @@ def parse_time_hint(text: str, *, now: float) -> TimeWindow | None:
             hint=hint,
         )
 
-    if "今晚" in hint or "今天晚上" in hint or "夜里" in hint:
-        day = midnight
-        if local.hour >= 23:
-            day = day + timedelta(days=1)  # "tonight" after 23:00 means tomorrow
-        return TimeWindow(
-            earliest_at=(day + timedelta(hours=19)).timestamp(),
-            latest_at=(day + timedelta(hours=23, minutes=30)).timestamp(),
-            due_at=(day + timedelta(hours=23, minutes=30)).timestamp(),
-            hint=hint,
-        )
-    if "明晚" in hint or "明天晚上" in hint:
-        day = midnight + timedelta(days=1)
-        return TimeWindow(
-            earliest_at=(day + timedelta(hours=19)).timestamp(),
-            latest_at=(day + timedelta(hours=23, minutes=30)).timestamp(),
-            due_at=(day + timedelta(hours=23, minutes=30)).timestamp(),
-            hint=hint,
-        )
-    if "明天" in hint or "明早" in hint:
-        day = midnight + timedelta(days=1)
-        return TimeWindow(
-            earliest_at=(day + timedelta(hours=9)).timestamp(),
-            latest_at=(day + timedelta(hours=22)).timestamp(),
-            due_at=(day + timedelta(hours=22)).timestamp(),
-            hint=hint,
-        )
+    # R-36：两条解析器不会算的修饰直接拒绝，绝不猜成最近的那个星期：
+    # ①相对月份（下个月/上个月）；②序数 weekday（第三个）。
+    if "个月" in hint:
+        return None
+    if re.search(r"第[一二三四五六七八九十两0-9]+个", hint):
+        return None
 
-    weekday = re.search(r"(?:周|星期|礼拜)([一二三四五六日天])", hint)
-    if weekday:
-        target_index = _WEEKDAYS[weekday.group(1)]
-        ahead = (target_index - local.weekday()) % 7 or 7  # "周X" always means ahead
-        day = midnight + timedelta(days=ahead)
-        return TimeWindow(
-            earliest_at=(day + timedelta(hours=10)).timestamp(),
-            latest_at=(day + timedelta(hours=22)).timestamp(),
-            due_at=(day + timedelta(hours=22)).timestamp(),
-            hint=hint,
-        )
-
+    # ---- clock time: the most precise signal, parsed first (R-34) ----------
+    hour: int | None = None
+    minute: int = 0
     clock_match = re.search(r"(\d{1,2}|[零一两二三四五六七八九十]+)\s*(?:点|:|：)(\d{1,2})?", hint)
     if clock_match:
         hour = _hour_value(clock_match.group(1))
-        if hour is None or hour > 23:
+        minute = int(clock_match.group(2) or 0) if clock_match.group(2) else 0
+        if hour is None or hour > 23 or minute > 59:
             return None
-        minute = int(clock_match.group(2) or 0)
-        if minute > 59:
-            return None
-        if any(word in hint for word in ("下午", "晚上", "傍晚")) and hour < 12:
+        if (
+            any(word in hint for word in ("下午", "晚上", "傍晚", "今晚", "明晚", "夜里"))
+            and hour < 12
+        ):
             hour += 12
         elif "中午" in hint and hour < 11:
             hour = 12
         elif "凌晨" in hint and hour >= 12:
             hour -= 12
-        day = midnight + timedelta(days=1) if "明天" in hint else midnight
+
+    # ---- the day the arrangement lands on ----------------------------------
+    day_offset = _day_offset(hint)
+    weekday_ahead: int | None = None
+    if day_offset is None:
+        weekday = re.search(r"(?:周|星期|礼拜)([一二三四五六日天])", hint)
+        if weekday:
+            weekday_ahead = (_WEEKDAYS[weekday.group(1)] - local.weekday()) % 7 or 7
+
+    # ---- with a clock time: place it on the resolved day (never default) ----
+    if hour is not None:
+        if day_offset is not None:
+            day = midnight + timedelta(days=day_offset)
+        elif weekday_ahead is not None:
+            day = midnight + timedelta(days=weekday_ahead)
+        else:
+            day = midnight
         target = day + timedelta(hours=hour, minutes=minute)
         if target <= local:
-            target = target + timedelta(days=1)  # a clock time already past is tomorrow
+            if day_offset is None and weekday_ahead is None:
+                target = target + timedelta(days=1)  # a clock time already past is tomorrow
+            else:
+                # the day was named but its clock time has passed — do not guess
+                return None
         return TimeWindow(
             earliest_at=(target - timedelta(minutes=30)).timestamp(),
             latest_at=(target + timedelta(minutes=30)).timestamp(),
             due_at=target.timestamp(),
             hint=hint,
         )
-    return None
+
+    # ---- no clock time: a day-level window, or nothing ---------------------
+    if day_offset is not None:
+        day = midnight + timedelta(days=day_offset)
+    elif weekday_ahead is not None:
+        day = midnight + timedelta(days=weekday_ahead)
+    elif "今晚" in hint or "今天晚上" in hint or "夜里" in hint:
+        day = midnight
+        if local.hour >= 23:
+            day = day + timedelta(days=1)  # "tonight" after 23:00 means tomorrow
+    else:
+        return None
+
+    evening = bool("晚" in hint or "夜里" in hint or "今晚" in hint or "晚上" in hint)
+    if evening:
+        return TimeWindow(
+            earliest_at=(day + timedelta(hours=19)).timestamp(),
+            latest_at=(day + timedelta(hours=23, minutes=30)).timestamp(),
+            due_at=(day + timedelta(hours=23, minutes=30)).timestamp(),
+            hint=hint,
+        )
+    return TimeWindow(
+        earliest_at=(day + timedelta(hours=9)).timestamp(),
+        latest_at=(day + timedelta(hours=22)).timestamp(),
+        due_at=(day + timedelta(hours=22)).timestamp(),
+        hint=hint,
+    )
 
 
 def is_vague_intent(text: str) -> bool:
@@ -327,6 +371,9 @@ class CommitmentDetector:
         self.fulfilled = 0
         self.vague = 0
         self.skipped = 0
+        #: R-34: an arrangement whose time could not be resolved — refused, never
+        #: silently landed on "today". Separate from ``skipped`` (already-past).
+        self.unparsed = 0
         self.ambiguous = 0
         self._warned: set[str] = set()
 
@@ -363,8 +410,12 @@ class CommitmentDetector:
             self.vague += 1  # "下次吧" is intent, not an arrangement (§12)
             return
         window = parse_time_hint(hint, now=float(self._clock()))
-        if window is None or window.due_at <= float(self._clock()):
-            # no explicit *future* arrangement → no commitment (§10/§36)
+        if window is None:
+            # R-34: unreadable time is refused *and visible*, never guessed onto
+            # today (§36). Kept apart from "already past" so the two are auditable.
+            self.unparsed += 1
+            return
+        if window.due_at <= float(self._clock()):
             self.skipped += 1
             return
         kind = DETECTABLE_FACTS[interaction_type]
@@ -384,7 +435,11 @@ class CommitmentDetector:
             target_activity=str(payload.get("target_activity", "") or ""),
             correlation_id=event.correlation_id,
             causation_id=event.event_id,
-            metadata={"description_source": interaction_type},
+            metadata={
+                "description_source": interaction_type,
+                # R-18c：承诺绑定**创建时的受众**，由事实携带；缺失即"受众未知"。
+                "audience": payload.get("audience") or {},
+            },
         )
         if created is not None:
             self.created += 1
@@ -589,6 +644,11 @@ class CommitmentManager:
         self.rescheduled = 0
         self.cancelled = 0
         self.persist_failures = 0
+        #: R-18c：承诺只在**创建它的那个受众**出现；每次因为受众不符/未知被挡下都计数
+        #: （日志面只说原因和数量，不写正文）。
+        self.audience_blocked = 0
+        self.audience_blocked_by_reason: dict[str, int] = {}
+        self._audience_warned: set[str] = set()
 
     # ------------------------------------------------------------- lifecycle
 
@@ -617,6 +677,40 @@ class CommitmentManager:
 
     def open(self) -> list[SocialCommitment]:
         return [item for item in self._items.values() if item.open]
+
+    # ------------------------------------------------------------- audience
+
+    @staticmethod
+    def normalize_audience(value: Any) -> dict[str, str]:
+        """The audience a promise was made in, as a *closed* shape (or empty).
+
+        群聊里答应的事 ∈ 那个群；私聊里答应的事 ∈ 那个人。缺字段/未知形态一律归空，
+        由调用方按"受众未知 = 不渲染"处理——绝不猜成"私聊"。
+        """
+        if not isinstance(value, dict):
+            return {}
+        kind = str(value.get("kind", "") or "")
+        if kind == "group":
+            group_id = str(value.get("group_id", "") or "")
+            return {"kind": "group", "group_id": group_id} if group_id else {}
+        if kind == "private":
+            user_id = str(value.get("user_id", "") or "")
+            return {"kind": "private", "user_id": user_id} if user_id else {}
+        return {}
+
+    def note_audience_block(self, reason: str) -> None:
+        """One promise was withheld from a prompt because of its audience."""
+        key = str(reason or "unknown")
+        self.audience_blocked += 1
+        self.audience_blocked_by_reason[key] = self.audience_blocked_by_reason.get(key, 0) + 1
+        if key in self._audience_warned:
+            return
+        self._audience_warned.add(key)
+        log = getattr(self.runtime, "_log", logger)
+        log.info(
+            "[Commitment] withheld from this prompt: reason=%s (counted, text never logged)",
+            key,
+        )
 
     def get(self, commitment_id: str) -> SocialCommitment | None:
         return self._items.get(commitment_id)
@@ -725,6 +819,7 @@ class CommitmentManager:
         metadata: dict[str, Any] | None = None,
     ) -> SocialCommitment | None:
         """Create — or refresh the identical open promise (§16)."""
+        audience = self.normalize_audience((metadata or {}).get("audience"))
         existing = next(
             (
                 item
@@ -734,6 +829,7 @@ class CommitmentManager:
                 and item.kind is kind
                 and item.target_activity == target_activity
                 and abs(item.due_at - window.due_at) < 60.0
+                and self.normalize_audience((item.metadata or {}).get("audience")) == audience
             ),
             None,
         )
@@ -762,7 +858,9 @@ class CommitmentManager:
             source_event_id=source_event_id,
             correlation_id=correlation_id,
             causation_id=causation_id or source_event_id,
-            metadata=dict(metadata or {}),
+            metadata={**dict(metadata or {}), "audience": audience}
+            if audience
+            else dict(metadata or {}),
         )
         commitment.description = self.describe(commitment)
         commitment.priority = PRIORITY_BY_KIND.get(kind.value, 0.5)
@@ -909,6 +1007,44 @@ class CommitmentManager:
         self._emit_outcome_fact(commitment, OUTCOME_FACT_RESCHEDULED, outcome="rescheduled")
         return True
 
+    def revoke_for_person(
+        self,
+        person_id: str,
+        *,
+        reason: str = "user_revoked",
+        by: str = "other_party_cancelled",
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        """撤销**这个人的**尚未了结的承诺，返回状态迁移轨迹（P3/I-03）。
+
+        只动 ``person_id`` 名下且 ``open`` 的承诺：别人的、以及已经是终态的，一律不碰
+        （终态再改就是伪造历史）。每条迁移记 ``before → after`` 与原因，供证据件逐条核对。
+
+        这里**只是入口**：谁在什么时候判定“用户反悔了”不属于本函数——
+        交互事实层目前没有取消类 fact，自动判定按显式缺口记账，不在这里猜文本。
+        """
+        records: list[dict[str, Any]] = []
+        for commitment in list(self._items.values()):
+            if len(records) >= limit:
+                break
+            if commitment.person_id != person_id or not commitment.open:
+                continue
+            before = commitment.status.value
+            if self.cancel(commitment, by=by, reason=reason):
+                records.append(
+                    {
+                        "commitment_id": commitment.commitment_id,
+                        "person_id": person_id,
+                        "kind": commitment.kind.value,
+                        "before": before,
+                        "after": commitment.status.value,
+                        "by": by,
+                        "reason": reason,
+                        "at": commitment.resolved_at,
+                    }
+                )
+        return records
+
     def cancel(self, commitment: SocialCommitment, *, by: str, reason: str) -> bool:
         """§23: who cancelled, why, when — a polite early notice ≠ a silent miss."""
         if not commitment.open:
@@ -1035,7 +1171,12 @@ class CommitmentManager:
             character_id=self.runtime.character_id,
             person_id=commitment.person_id,
             interaction_type=interaction_type,
-            source="commitment",
+            # R-32: a derived fact must not claim a *platform* origin. This one is
+            # computed from a promise, so it says "runtime" — which the audience gate
+            # already trusts as "internal, not an outside claim" — instead of rewriting
+            # the person's QQ binding and making their shared memories unreadable
+            # until they happen to speak again.
+            source="runtime",
             timestamp=float(self._clock()),
             outcome=outcome,
             significance=InteractionSignificance(significance),

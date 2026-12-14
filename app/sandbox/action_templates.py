@@ -9,7 +9,27 @@ system knowledge; a hardcoded character is not (§10).
 
 from __future__ import annotations
 
+import re
 from typing import Any
+
+#: D29-01：模板占位符的收尾检查。已知占位符给定中性词；残留的 ``{xxx}`` 由正则兜底，
+#: 保证 ``玩{game}`` 这类字面量**再也不会**出现在日志、证据件或界面上。
+PLACEHOLDER_FALLBACKS: dict[str, str] = {"game": "游戏"}
+_PLACEHOLDER_RE = re.compile(r"\{([a-z_][a-z0-9_]*)\}")
+
+#: system-level mode ids the *engine* can derive (home/outdoor by place, gaming
+#: and online_social by activity, deep_night by the clock). A character bible may
+#: simply not declare one of these — then nothing can ever activate it and the
+#: templates depending on it are not owned (V35-03: that is a reported gap, not a
+#: fatal compile error). A template naming an id *outside* this set is a
+#: catalogue bug and still breaks loudly.
+CONVENTIONAL_MODES: dict[str, dict[str, Any]] = {
+    "home": {"priority": 10, "default": True},
+    "outdoor": {"priority": 20},
+    "gaming": {"priority": 30},
+    "online_social": {"priority": 40},
+    "deep_night": {"priority": 30},
+}
 
 ACTION_TEMPLATES: dict[str, dict[str, Any]] = {
     "play_minecraft": {
@@ -45,6 +65,28 @@ ACTION_TEMPLATES: dict[str, dict[str, Any]] = {
         "need_cost": {"sleepiness": 0.05, "hunger": 0.04, "thirst": 0.04},
         "modes": ["home", "gaming"],
         "detail_pool": ["在打Boss", "在刷成就", "在读档重来"],
+    },
+    "late_night_quiet": {
+        # V35-03 §3: ``deep_night`` 此前在动作层零绑定——档案里的深夜行为（安静下来、
+        # 翻旧照片、把东西归位、安静吃布丁）没有任何消费者。这条模板把模式本身变成
+        # 一个可选活动：``requires_mode`` 让它在没有该模式的世界上干脆不存在，
+        # 有该模式的世界里只在模式激活时才进候选（D16：此前它既没被播种、
+        # 也没有任何门控，属于「选了等于没选」）。
+        "activity": "home",
+        "name": "安静地待着",
+        "spaces": ["bedroom", "livingroom"],
+        "min_minutes": 15,
+        "typical_minutes": 40,
+        "max_minutes": 90,
+        "interruptibility": 0.3,
+        "priority": 0.35,
+        "tags": ["quiet", "night"],
+        # 深夜不是需求驱动的动作：给很低的松弛，优先级排在需求动作之后
+        "need_relief": {"entertainment": 0.15},
+        "need_cost": {"sleepiness": 0.02},
+        "modes": ["home", "deep_night"],
+        "requires_mode": ["deep_night"],
+        "detail_pool": ["翻着旧照片", "把桌上的东西归位", "安静地吃布丁", "盯着天花板发呆"],
     },
     "watch_animation": {
         "activity": "reading",
@@ -243,7 +285,15 @@ ACTION_TEMPLATES: dict[str, dict[str, Any]] = {
         "need_relief": {"household_maintenance": 0.95},
         "need_cost": {"sleepiness": 0.02},
         "effects": {"object:trash_bag.level": -1.0},
+        # D22: an empty bag is not a reason to walk out with it. The requirement is
+        # data, not a branch: "only while the container is above this level".
+        "requires_object_level_above": {"trash_bag": 0.0},
         "modes": ["outdoor"],
+        # V35-03 §1: 12 个空间里 10 个没有任何动作目标，`outside` 只连 apartment，
+        # 所以“有连线、无动作”。扔垃圾必须真的走到楼外，否则轨迹里永远没有 `outside`。
+        # 目的地写成“按世界择一”：基线世界没有 `outside`（只有 11 个空间），此时退到
+        # `neighborhood`；绝不能让 resolver 的“缺失目的地→第一个商店”把扔垃圾送到便利店。
+        "destination": ["outside", "neighborhood"],
         "detail_pool": ["去扔垃圾"],
     },
     "pick_up_package": {
@@ -260,6 +310,8 @@ ACTION_TEMPLATES: dict[str, dict[str, Any]] = {
         "need_relief": {"household_maintenance": 0.2},
         "effects": {"object:package_box.present": 0.0},
         "modes": ["outdoor"],
+        # 取快递在小区（快递柜），让 `neighborhood` 也可达而不是只在边上挂着。
+        "destination": ["neighborhood", "outside"],
         "detail_pool": ["去取快递"],
     },
     "buy_cola": {
@@ -574,6 +626,10 @@ def resolve_action_template(
         "dessert": anchors.get("dessert", ""),
         "fruit": anchors.get("fruit", ""),
         "project": project_id,
+        # D29-01：``play_minecraft`` 的显示名模板是 ``玩{game}``，但过去没有 ``game``
+        # 的来源，于是日志与证据里留下了字面量 ``玩{game}``。世界若种了 ``game`` 锚点就用它，
+        # 否则用中性词——**占位符绝不允许漏到对外文本里**（见 _substitute 的收尾检查）。
+        "game": str(anchors.get("game") or PLACEHOLDER_FALLBACKS["game"]),
     }
     payload: dict[str, Any] = {"id": template_id}
     for key, value in template.items():
@@ -586,13 +642,34 @@ def resolve_action_template(
         if mapped is None:
             return None
         payload["spaces"] = mapped
-        destination = str(payload.get("destination", ""))
-        if destination:
+        destination = payload.get("destination", "")
+        # V35-03 D15: keep the *authored chain* on the definition. ``destination``
+        # below is only this bible's pick; the runtime re-resolves against the live
+        # world, which can be smaller than the compiled one (restored snapshot).
+        chain = (
+            [str(item) for item in destination if str(item)]
+            if isinstance(destination, (list, tuple))
+            else ([str(destination)] if isinstance(destination, str) and destination else [])
+        )
+        if chain:
+            payload["destination_alternatives"] = chain
+        if isinstance(destination, (list, tuple)):
+            # V35-03: a destination may name alternatives ("outside, else neighborhood")
+            # so a world without the first one still walks somewhere sensible instead of
+            # falling through to the shop fallback below.
+            chosen = next((str(item) for item in destination if str(item) in space_ids), "")
+            if chosen:
+                payload["destination"] = chosen
+            else:
+                payload.pop("destination", None)
+            destination = chosen
+        if isinstance(destination, str) and destination:
             if destination in space_ids:
                 pass
-            elif shop_ids:
-                payload["destination"] = shop_ids[0]
             else:
+                # D14: never reroute to "the first shop" — that sent 扔垃圾 to the
+                # convenience store, which is semantically wrong. A destination that
+                # does not exist in this world is simply dropped.
                 payload.pop("destination", None)
     # social_space must exist; else fall back to any seeded social space
     social_ref = str(payload.get("social_space", ""))
@@ -609,6 +686,13 @@ def _substitute(value: Any, values: dict[str, str]) -> Any:
         out = value
         for key, replacement in values.items():
             out = out.replace("{" + key + "}", replacement)
+        if "{" in out:
+            # D29-01：模板占位符必须被吃掉。残留 ``{xxx}`` 曾经以 ``玩{game}`` 的形式
+            # 进了运行日志与证据件，看起来像产品坏了，读的人也找不到原因。
+            # 已知占位符用约定的中性词；未知的退化成裸词，**绝不把花括号留在对外文本里**。
+            out = _PLACEHOLDER_RE.sub(
+                lambda match: PLACEHOLDER_FALLBACKS.get(match.group(1), match.group(1)), out
+            )
         return out
     if isinstance(value, list):
         return [_substitute(item, values) for item in value]
@@ -638,3 +722,85 @@ def map_spaces(
         if space in space_ids or (space == "home" and home_space in space_ids)
     ]
     return mapped or None
+
+
+class UnknownActionModeError(ValueError):
+    """An action template references a mode the character bible does not define."""
+
+
+def template_mode_ids() -> frozenset[str]:
+    """Every mode id the catalogue can run in, *derived* from the template data.
+
+    Nothing is authored twice: the templates' own ``modes`` fields are the single
+    source of truth, so this set can never disagree with the catalogue.
+    """
+    return frozenset(
+        str(mode)
+        for template in ACTION_TEMPLATES.values()
+        for mode in (template.get("modes") or ())
+    )
+
+
+def template_required_mode_ids() -> frozenset[str]:
+    """Modes a template declares as its **existence contract** (``requires_mode``).
+
+    These are optional dependencies: a character bible without 深夜模式 simply
+    owns no 深夜 action (V35-03 D16), so their absence is a reported ownership
+    fact, not a rename. Expression-only mode references keep the loud check.
+    """
+    return frozenset(
+        str(mode)
+        for template in ACTION_TEMPLATES.values()
+        for mode in (template.get("requires_mode") or ())
+    )
+
+
+def templates_requiring_mode(mode_id: str) -> list[str]:
+    """Catalogue templates bound to one mode (``requires_mode`` declarations)."""
+    return sorted(
+        template_id
+        for template_id, template in ACTION_TEMPLATES.items()
+        if mode_id in {str(mode) for mode in (template.get("requires_mode") or ())}
+    )
+
+
+def validate_template_modes(bible_modes: Any) -> dict[str, list[str] | str]:
+    """Bind the catalogue to the character bible, loudly where it matters.
+
+    Two different kinds of "the bible does not define this mode":
+
+    * **a conventional id it simply does not have** (``gaming``, ``online_social``,
+      ``deep_night``…) — the world can never enter that mode, so the templates
+      bound to it are *not owned*. Reported under ``unavailable`` and in the seed's
+      coverage rows, never fatal: otherwise a character bible with only 宅家/外出
+      could not be compiled at all (V35-03 — a user's own character is a first
+      class case, not a fixture).
+    * **an id no conventional vocabulary knows** — a typo or a removed/renamed
+      id in the catalogue itself. That still raises: silently dropping the action
+      it carries is exactly the failure this check exists for.
+    """
+    known = {str(getattr(mode, "id", mode)) for mode in bible_modes or ()}
+    used = template_mode_ids()
+    if not known:
+        # A bible without a ``## Modes`` section has no mode identity to drift
+        # from (fixture bibles, alternate characters): nothing to rename, so this
+        # is not the failure the check exists to catch.
+        return {"used": sorted(used), "unused": [], "skipped": "bible defines no modes"}
+    unknown = sorted(used - known)
+    conventional = set(CONVENTIONAL_MODES)
+    fatal = sorted(set(unknown) - conventional)
+    if fatal:
+        raise UnknownActionModeError(
+            "action templates reference modes no character bible can define: "
+            + ", ".join(fatal)
+            + " (bible defines: "
+            + ", ".join(sorted(known))
+            + ")"
+        )
+    return {
+        "used": sorted(used),
+        "unused": sorted(known - used),
+        # modes this world does not have → the actions bound to them are unownable
+        # on purpose (reported in coverage, never silently dropped)
+        "unavailable": sorted(set(unknown) & conventional),
+    }

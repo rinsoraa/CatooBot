@@ -10,6 +10,7 @@ mutations flow through ``_transaction`` and the only writer is this runtime
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import time
 import uuid
@@ -18,7 +19,7 @@ from collections.abc import Callable
 from typing import Any
 
 from app.runtime.console_world import ConsoleWorldReporter, console_world_snapshot
-from app.sandbox.actions import ActionSystem
+from app.sandbox.actions import ActionSystem, infeasible_reason, resolve_destination
 from app.sandbox.bible import CharacterBible
 from app.sandbox.cognitive import CognitiveContext, CognitiveContextBuilder
 from app.sandbox.commitments import (
@@ -108,7 +109,7 @@ from app.sandbox.seed import (
     build_spaces,
     seeded_rng,
 )
-from app.sandbox.store import SandboxStore
+from app.sandbox.store import SandboxStore, SnapshotCorrupted
 from app.sandbox.world import (
     InventorySystem,
     ObjectSystem,
@@ -121,6 +122,14 @@ from app.utils.narrator import narrate
 logger = logging.getLogger("CatooBot.Sandbox")
 
 TickListener = Callable[[dict[str, Any]], None]
+
+#: V35-04 G8 — the bible's own line is ``door 门（玄关）：外出必经``. Crossing the
+#: home/outside threshold is therefore a stop *in the doorway*, never a teleport from
+#: a room to the street: the deterministic 7-day runs left home 39–43 times per seed
+#: and printed ``entrance`` **zero** times, so 垃圾袋/门/快递盒 (OB8/OB11/OB12) could not
+#: be observed at all. Only the *walk* is split (the action keeps running, saying
+#: 出门路上); a world without an ``entrance`` space walks straight through, visibly.
+DOORWAY_SPACE = "entrance"
 
 
 def seed_pets(runtime: Any) -> Any:
@@ -328,6 +337,9 @@ class SandboxRuntime:
         self.social = RelationshipUpdateEngine(self)
         #: an accepted invitation waiting for its shared-activity outcome (§19)
         self._accepted_invitation: dict[str, Any] | None = None
+        #: R-30: monotonic counters of invitations that will never be honoured, by
+        #: reason. Never derived from the pending dict, which is gone by definition.
+        self.invitation_expiries: dict[str, int] = {}
         #: Phase 16 §46-§49: the *current* social interaction session (runtime
         #: only — person/space/timing/counts, never message bodies) while a real
         #: conversation is in progress; repeat messages stay inside it instead of
@@ -351,6 +363,10 @@ class SandboxRuntime:
         self._notes: list[str] = []  # micro-continuity feed
         self._restored = False
         self._private_chat_until = 0.0  # online-social window after a chat
+        #: V35-04 G8: the second leg of a doorway crossing, started on the next tick.
+        #: ``{"action_id", "space_id", "reason", "duration_minutes"}`` — an empty
+        #: ``action_id`` means "just finish the walk home" (the errand already ended).
+        self._doorway: dict[str, Any] | None = None
         #: narrative-on-every-tick switch (logging.narrate_world_ticks)
         self.narrate_ticks = False
         #: optional ContinuityManager — meaningful events feed recent_events
@@ -386,6 +402,8 @@ class SandboxRuntime:
                 clock=clock,
                 nap_spots=self._nap_spots(),
                 gaming_action_ids=self._gaming_action_ids(),
+                # V35-04 PT4: the pet clause is written in the bible's own words
+                behaviour_words=list(getattr(getattr(bible, "pet", None), "actions", ()) or ()),
             )
             if self.pet is not None
             else None
@@ -465,6 +483,19 @@ class SandboxRuntime:
         await self.store.state_set("phase", self.phase.value)
         self._derive_modes()
         await self._sync_state()
+        # 启动时就核对「配置里的主人」与「身份行里写的号」（审计 G9303）：
+        # 分裂时不是静默跑起来，而是留一条明确的告警，并且入站闸会拒绝两边。
+        try:
+            await self.check_owner_identity()
+        except Exception:  # noqa: BLE001 - 核对失败不阻断启动，闸自己会 fail-closed
+            self._log.exception("[Sandbox] owner identity check failed")
+        if not restored:
+            # V35-03 D21: a freshly seeded world writes its first snapshot at once.
+            # Otherwise "no snapshot rows but world state exists" (a world whose
+            # snapshots were deleted) would be indistinguishable from "seeded one
+            # second ago", and the fail-closed rule would refuse to boot a healthy
+            # brand-new world.
+            await self._snapshot()
 
     async def shutdown(self) -> None:
         self.phase = SandboxPhase.stopped
@@ -782,6 +813,39 @@ class SandboxRuntime:
         report: dict[str, Any] = {"minutes": step, "pet": [line for _k, line in pet_events]}
         self._last_tick = now
 
+        # V35-04 G8 second leg: she stepped into the doorway on the previous tick, so the
+        # rest of the walk happens now — *before* the action lifecycle, so an errand can
+        # never apply its effects from the hallway.
+        if self._doorway is not None:
+            pending, self._doorway = self._doorway, None
+            if self.current_action is not None and self.current_action.id == str(
+                pending.get("instance_id", "")
+            ):
+                moved = self.move_entity(
+                    entity_id="character",
+                    to_space=str(pending["walk_to"]),
+                    source="character_action",
+                    reason=str(pending.get("action_id", "") or "doorway"),
+                    correlation=f"act_{self.current_action.id}",
+                )
+                self.current_action.detail = str(pending.get("detail", "") or "")
+                if moved.ok:
+                    # the walk out took time; the errand's own clock starts on arrival
+                    dwell = max(0.0, float(self._clock()) - float(pending.get("opened_at", 0.0)))
+                    self.current_action.planned_end_at += dwell
+                self._log.info(
+                    "[Sandbox] doorway through: %s -> %s (action=%s)",
+                    DOORWAY_SPACE,
+                    pending["walk_to"],
+                    pending.get("action_id", ""),
+                )
+                report["doorway"] = "through" if moved.ok else f"blocked:{moved.error}"
+            else:
+                # the action ended while she was still in the hallway (interrupt or
+                # refusal): she stays where she is and the next decision walks from here
+                report["doorway"] = "dropped"
+                self._log.info("[Sandbox] doorway leg dropped: %s", pending.get("action_id"))
+
         # Action lifecycle.
         if self.current_action is not None:
             self.current_action.progress = self.actions.progress(self.current_action, now=now)
@@ -811,6 +875,7 @@ class SandboxRuntime:
             signature = self.decision_opportunity()
             suppressed = signature == self._last_decision_signature
             drove = False
+            decision_reason = "suppressed"
             if suppressed:
                 # §7/§8/§11 (Phase 15): the *same* unchanged situation is not
                 # decided again — no repeated engine run and certainly no
@@ -827,7 +892,10 @@ class SandboxRuntime:
                 self._last_decision_signature = signature
                 drove = await self.goals.advance(space_id=self.character.location)
                 if not drove:
-                    await self._decide_and_apply(space_id=self.character.location)
+                    decision = await self._decide_and_apply(space_id=self.character.location)
+                    decision_reason = decision.reason_codes[0] if decision.reason_codes else ""
+                else:
+                    decision_reason = "goal"
                 self.events.publish(
                     SandboxEventType.AUTONOMOUS_DECISION,
                     source="character",
@@ -846,6 +914,10 @@ class SandboxRuntime:
             report["action_selected"] = (
                 self.current_action.definition_id if self.current_action else ""
             )
+            # V35-03 D16 observability: the *reason* a step went the way it did. A
+            # critical need preempting a night-mode action must be visible to the
+            # driver instead of looking like "she simply did not choose it".
+            report["decision_reason"] = decision_reason
 
         self._derive_modes()
         # derived projection: `needs:energy` is the writer; this mirror is
@@ -1436,7 +1508,37 @@ class SandboxRuntime:
             self.current_action = None
             return
 
+        # R-30: a pending invitation belongs to *its own* action instance, never to
+        # "whatever she is doing now". A different act completing means that promise
+        # can no longer be honoured — expire it (visibly) *before* the completion is
+        # published, so this act keeps its own solo audience proof.
+        invitation = self._accepted_invitation
+        if (
+            isinstance(invitation, dict)
+            and str(invitation.get("instance_id", "") or "") != action.id
+        ):
+            await self._expire_accepted_invitation("superseded")
+
         correlation = f"act_{action.id}"
+        if self._doorway is not None and self._doorway.get("instance_id") == action.id:
+            # V35-04 G8: an action can only *finish where it happens*. If the walk out was
+            # still pending (a direct caller completed it before the world ticked), the
+            # second leg happens now — completion never happens from the hallway, and the
+            # §30 walk home below then runs from the real place.
+            pending, self._doorway = self._doorway, None
+            self.move_entity(
+                entity_id="character",
+                to_space=str(pending.get("walk_to", "") or ""),
+                source="character_action",
+                reason=str(pending.get("action_id", "") or "doorway"),
+                correlation=correlation,
+            )
+            action.detail = str(pending.get("detail", "") or "")
+            self._log.info(
+                "[Sandbox] doorway through on completion: %s (action=%s)",
+                pending.get("walk_to"),
+                pending.get("action_id", ""),
+            )
 
         def apply() -> None:
             self.actions.finish(action, ActionStatus.completed)
@@ -1542,7 +1644,7 @@ class SandboxRuntime:
                     )
                 elif effect_key.startswith("commission:"):
                     self._advance_commission(float(value))
-            if definition.destination:
+            if resolve_destination(definition, self.spaces.ids()):
                 # she walked home after the errand (§30: space affects behavior)
                 self.move_entity(
                     entity_id="character",
@@ -1603,11 +1705,14 @@ class SandboxRuntime:
             reason="natural_completion",
         )
         self._notes.append(f"{definition.name}做完了")
-        pending = self._accepted_invitation
+        accepted = self._accepted_invitation
         shared_with: dict[str, Any] | None = None
-        if pending is not None and pending.get("action_id") == definition.id:
+        # R-30: honour the invitation only for the exact action instance it accepted.
+        # Matching on the definition id alone let a stale promise attach this person
+        # to a later, unrelated act of the same kind (the "挂名" risk).
+        if accepted is not None and str(accepted.get("instance_id", "") or "") == action.id:
             self._accepted_invitation = None
-            shared_with = dict(pending)
+            shared_with = dict(accepted)
             # §23: if exactly one open promise fits this activity, this *is* it
             matched, _why = self.commitments.match_shared_activity(
                 str(shared_with.get("person_id", "")),
@@ -1655,6 +1760,56 @@ class SandboxRuntime:
         await self.store.save_action(action)
         await self._resume_interrupted()
         await self._sync_state()
+
+    async def _expire_accepted_invitation(self, reason: str, *, instance_id: str = "") -> bool:
+        """R-30: record an accepted invitation that can never be honoured.
+
+        An invitation is a promise she made to someone. If the action it was for is
+        interrupted, superseded or otherwise gone, dropping the dict silently would
+        erase that promise from her world — the same class of harm as R-24's silent
+        residue. So the expiry is always **visible three ways**: a bus event, an
+        audit row, and a monotonic counter. The pending dict itself is cleared,
+        because the proof it would suppress belongs to a different act now.
+
+        ``instance_id`` narrows the call to "this is the very action that invitation
+        was for"; a pending dict from before R-30 carries no instance id, so it can
+        never match and is expired rather than honoured.
+        """
+        invitation = self._accepted_invitation
+        if not isinstance(invitation, dict):
+            return False
+        bound = str(invitation.get("instance_id", "") or "")
+        if instance_id and bound != instance_id:
+            return False
+        self._accepted_invitation = None
+        self.invitation_expiries[reason] = self.invitation_expiries.get(reason, 0) + 1
+        action_id = str(invitation.get("action_id", "") or "")
+        self.events.publish(
+            SandboxEventType.INVITATION_EXPIRED,
+            source="runtime",
+            target=action_id,
+            payload={
+                "person_id": str(invitation.get("person_id", "") or ""),
+                "action_id": action_id,
+                "action_instance_id": bound,
+                "reason": reason,
+            },
+        )
+        self._log.info(
+            "[Sandbox] accepted invitation expired: reason=%s action=%s instance=%s total=%s",
+            reason,
+            action_id,
+            bound,
+            self.invitation_expiries[reason],
+        )
+        await self._append_event(
+            "invitation_expired",
+            f"答应下来的活动没做成（{reason}）",
+            source=EventSource.system,
+            level=EventLevel.normal,
+            reason=reason,
+        )
+        return True
 
     def _commitment_step_shared(self, action: Any, definition: Any) -> dict[str, Any] | None:
         """The promise this completing action was honouring (Phase 9.1 §20-§23).
@@ -1805,35 +1960,117 @@ class SandboxRuntime:
         reason: list[str] | None = None,
         space_id: str | None = None,
         duration_minutes: float | None = None,
+        detail: str = "",
     ) -> ActionInstance | None:
         definition = self.actions.definitions.get(action_id)
         if definition is None:
+            return None
+        # V35-03 D22 hard gate: candidate filtering keeps an infeasible action out of
+        # the selector, but goal steps and external requests call this method
+        # directly — so the same rule is enforced here. A goal step then fails
+        # visibly ("action_not_started") instead of walking out with an empty bag.
+        refusal = infeasible_reason(definition, self.objects)
+        if refusal:
+            self._log.info("[Sandbox] action %s not started: %s (infeasible)", action_id, refusal)
             return None
         target_space = space_id or self._space_for(definition)
         urgency = max(
             (self.needs.pressure(key) for key in definition.need_relief),
             default=0.0,
         )
-        if definition.destination:
-            target_space = definition.destination
+        # V35-03 D15: the walk target is resolved against the *live* space set, not
+        # the compiled seed — a restored world can lack a space the bible declares.
+        destination = resolve_destination(definition, self.spaces.ids())
+        destination_dropped = bool(
+            (definition.destination or definition.destination_alternatives) and not destination
+        )
+        if destination:
+            target_space = destination
+        # V35-04 G8: the doorway splits the *walk*, never the destination check. A start
+        # that could never reach its space must fail here and now — a goal step has to
+        # see the failure at start, or it would hang waiting for an outcome that never
+        # comes (the doorway leg is reachable, the destination is not).
+        if target_space not in self.spaces.ids():
+            self._refuse_start(action_id, target_space, "unknown_space")
+            return None
+        if target_space != self.character.location and not self._space_enterable(
+            self.character.location, target_space
+        ):
+            self._refuse_start(action_id, target_space, "not_reachable")
+            return None
+        # V35-04 G8: `door 门（玄关）：外出必经`. A walk that crosses the home/outside
+        # threshold is two legs, and the doorway is a place she is actually in for a
+        # full tick — 3 × 7 days of deterministic simulation printed `entrance` **zero**
+        # times, which is exactly why 垃圾袋/门/快递盒 (OB8/OB11/OB12) could never show up.
+        #
+        # Only the *walk* is deferred (never the action): the instance keeps its own
+        # identity from this moment on, so goal steps, trip bookkeeping and the effect
+        # timeline are untouched — she simply stands in the hall for this tick and the
+        # street starts on the next one.
+        crossing = self._crosses_threshold(target_space)
+        # R-30: if she is starting something while an *older* accepted invitation is
+        # still pending for an action that is no longer the current one, that promise
+        # cannot be honoured any more — record it before it silently suppresses the
+        # next completion's audience proof.
+        pending_invitation = self._accepted_invitation
+        if isinstance(pending_invitation, dict) and (
+            self.current_action is None
+            or self.current_action.id != str(pending_invitation.get("instance_id", "") or "")
+        ):
+            await self._expire_accepted_invitation("superseded")
+        if self._doorway is not None and not str(self._doorway.get("instance_id", "")):
+            # a pending walk home is superseded by whatever she does next — otherwise
+            # the next tick would drag her back to the doorway mid-errand
+            self._doorway = None
+        if crossing and self.spaces.get(DOORWAY_SPACE) is None:
+            self._log.info(
+                "[Sandbox] no doorway in this world: walking straight to %s", target_space
+            )
+            crossing = False
         instance = self.actions.start(
             definition,
             space_id=target_space,
             reason_code=(reason[0] if reason else "decision"),
             urgency=urgency,
             duration_minutes=duration_minutes,
+            detail=detail,
         )
         correlation = f"act_{instance.id}"
+        walk_to = target_space
+        if crossing:
+            walk_to = DOORWAY_SPACE
+            outgoing = bool(self.spaces.is_home(str(self.character.location)))
+            self._doorway = {
+                "walk_to": target_space,
+                "action_id": action_id,
+                "instance_id": instance.id,
+                "detail": instance.detail,
+                # the errand's own clock starts when she *arrives*: the doorway dwell
+                # must not eat into shopping time, or a short errand would be due the
+                # moment she reaches the shop and the destination row would vanish.
+                "opened_at": float(self._clock()),
+            }
+            instance.detail = (
+                f"出门路上（去{self.spaces.name(target_space)}）" if outgoing else "回家的路上"
+            )
         # §9/remediation: movement first, through the canonical gate only —
         # a rejected move fails the action instead of teleporting her there.
-        if target_space != self.character.location:
+        if walk_to != self.character.location:
             moved = self.move_entity(
                 entity_id="character",
-                to_space=target_space,
+                to_space=walk_to,
                 source="character_action",
                 reason=action_id,
                 correlation=correlation,
             )
+            if moved.ok and crossing:
+                # V35-04 G8: visible in the log, not only inferable from a location row
+                self._log.info(
+                    "[Sandbox] doorway open: %s (to=%s action=%s)",
+                    DOORWAY_SPACE,
+                    target_space,
+                    action_id,
+                )
             if not moved.ok:
                 instance.status = ActionStatus.blocked
                 self.events.publish(
@@ -1869,6 +2106,11 @@ class SandboxRuntime:
                 "action_instance_id": instance.id,
                 "space": target_space,
                 "detail": instance.detail,
+                # V35-04 G8: the doorway leg is visible in the audit trail
+                "walk_via": DOORWAY_SPACE if crossing else "",
+                # V35-03 D15: visible, not silent, when the world cannot offer the
+                # authored destination (she then just does it where she stands)
+                "destination_dropped": destination_dropped,
             },
             correlation_id=correlation,
         )
@@ -1893,7 +2135,66 @@ class SandboxRuntime:
             return self.character.location
         if self.character.location in definition.spaces:
             return self.character.location
+        # Deliberately the compiled choice: if this world lacks that room the move is
+        # rejected and the caller learns it (a purchase must not happen at home just
+        # because the shop is missing). Destinations are the case that *is* re-resolved
+        # against the live world — see resolve_destination / D15.
         return definition.spaces[0] if definition.spaces else self.character.location
+
+    def _refuse_start(self, action_id: str, space: str, reason: str) -> None:
+        """§9: a start that can never reach its space fails here, auditably.
+
+        Same rejection ``move_entity`` would produce (rejected mutation + event + failed
+        action), just decided before the walk begins. Used for a missing space and for an
+        unreachable one, so the doorway can never turn "this errand is impossible" into
+        "she stands in the hall for a tick".
+        """
+        self._record_rejected(
+            target="character.location",
+            field="location",
+            source="character_action",
+            reason=f"move_rejected:{reason}",
+        )
+        self.events.publish(
+            SandboxEventType.ENTITY_MOVE_REJECTED,
+            source="character",
+            target=space,
+            payload={"reason": reason},
+        )
+        self.events.publish(
+            SandboxEventType.ACTION_FAILED,
+            source="character",
+            target=action_id,
+            payload={"reason": f"move_rejected:{reason}", "space": space},
+        )
+        self._log.warning(
+            "[Sandbox] action %s not started: cannot reach %s (%s)", action_id, space, reason
+        )
+
+    # ------------------------------------------------- doorway (V35-04 G8)
+
+    def _space_is_home(self, space_id: str) -> bool:
+        """Is this space on the home side of the threshold?
+
+        Read from the **bible's** space table (compiled into the seed), never from the
+        restored snapshot's ``private`` flag: the baseline fixture in this project marks
+        走廊/电梯/小区 as ``private=True``, so a snapshot-derived answer calls every space
+        "home" and no threshold is ever crossed. Chief's rule for this gate says the same
+        thing — ownership comes from the bible's ``Spaces``, not from runtime state.
+        """
+        for space in self.seed.spaces:
+            if space.id == space_id:
+                return str(space.kind) not in ("outdoor", "shop", "transit")
+        return False
+
+    def _crosses_threshold(self, target_space: str) -> bool:
+        """Does walking to ``target_space`` cross the home/outside threshold?"""
+        here = str(getattr(self.character, "location", "") or "")
+        if not here or not target_space or here == target_space:
+            return False
+        if here == DOORWAY_SPACE or target_space == DOORWAY_SPACE:
+            return False  # already in the doorway, or walking to it on purpose
+        return self._space_is_home(here) != self._space_is_home(target_space)
 
     # ------------------------------------------------------- external events
 
@@ -2086,6 +2387,7 @@ class SandboxRuntime:
         received_id: str,
         correlation: str,
         hint_text: str = "",
+        audience: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """§14: invitation → decision pipeline → (maybe) interrupt + action.
 
@@ -2128,6 +2430,7 @@ class SandboxRuntime:
                 causation=received_id,
                 activity=activity,
                 hint_text=hint_text,
+                audience=audience,
             )
             return result
         self.events.publish(
@@ -2151,12 +2454,19 @@ class SandboxRuntime:
             causation=received_id,
             activity=activity,
             hint_text=hint_text,
+            audience=audience,
         )
         person = self.persons.for_qq(actor)
+        # R-30: a new acceptance replaces any older pending promise — that older one
+        # is expired *visibly* rather than overwritten in silence.
+        await self._expire_accepted_invitation("replaced")
         self._accepted_invitation = {
             "person_id": person.person_id,
             "external_ids": dict(person.external_ids),
             "action_id": outcome.action_id,
+            # R-30: the *instance*, not just the definition — this is what makes
+            # "the act she agreed to" distinguishable from a later same-kind act.
+            "instance_id": str(started.id),
             "correlation": correlation,
             # Phase 9 §36: the wording that may or may not contain an arrangement
             "time_hint": hint_text[:120],
@@ -2187,6 +2497,7 @@ class SandboxRuntime:
         causation: str,
         activity: str = "",
         hint_text: str = "",
+        audience: dict[str, str] | None = None,
     ) -> None:
         person = self.persons.for_qq(actor)
         fact = SocialInteractionFact.create(
@@ -2202,6 +2513,8 @@ class SandboxRuntime:
                 # Phase 9 §35: the detector reads the *fact*, never the chat
                 "target_activity": activity,
                 "time_hint": hint_text[:120],
+                # R-18c：这桩答应发生在哪个受众里（群 / 某个私聊）。
+                "audience": dict(audience or {}),
             },
         )
         task = asyncio.create_task(
@@ -2247,15 +2560,25 @@ class SandboxRuntime:
         # Phase 14 §35: the same serialization point as ``tick`` — the two
         # entry points take turns, so no reader ever sees a half-updated world
         async with self._world_lock:
-            results: list[dict[str, Any]] = []
-            while True:
-                event = self.external_queue.pop()
-                if event is None:
-                    break
-                results.append(await self._process_external(event))
-            if results:
-                await self._persist_external_state()
-            return results
+            return await self._drain_external_locked()
+
+    async def ingest_external(self, event: ExternalWorldEvent) -> dict[str, Any] | None:
+        """Return the influence for this event without another lane/tick taking its result."""
+        async with self._world_lock:
+            if not await self.submit_external(event):
+                return None
+            results = await self._drain_external_locked()
+            return next(
+                (result for result in results if result.get("event_id") == event.event_id), None
+            )
+
+    async def _drain_external_locked(self) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        while event := self.external_queue.pop():
+            results.append(await self._process_external(event))
+        if results:
+            await self._persist_external_state()
+        return results
 
     async def handle_external(self, event: ExternalEvent) -> dict[str, Any]:
         """Phase-2 compatibility entry: adapt → same pipeline as ``wakeup``."""
@@ -2296,6 +2619,9 @@ class SandboxRuntime:
                 "influence": decision.action.value,
                 "reason": decision.reason_code,
                 "content": event.content[:80],
+                # R-28：稳定定位键（QQ 侧是 qq_<message_id>）。删除消息时按它摘除
+                # 这条 payload 里的原话切片，不靠文本匹配。
+                "source_event_id": str(getattr(event, "event_id", "") or ""),
             },
             correlation_id=event.correlation_id,
         )
@@ -2358,6 +2684,7 @@ class SandboxRuntime:
                 received_id=received.event_id if received else "",
                 correlation=correlation,
                 hint_text=str(event.content or ""),
+                audience=self.qq_audience(event.metadata, event.actor_id),
             )
             result["interrupt"] = bool(outcome.get("interrupt"))
             result["decision"] = outcome.get("decision")
@@ -2429,6 +2756,25 @@ class SandboxRuntime:
             )
         return pending
 
+    @staticmethod
+    def qq_audience(metadata: Any, actor: str = "") -> dict[str, str]:
+        """The QQ audience a fact happened in: one group, or one private chat.
+
+        R-18c：承诺必须绑创建受众。这里只从运输层事实里读（群号 / 会话 id），
+        读不出就返回空 —— 空表示"受众未知"，由读取侧按不渲染处理，绝不默认私聊。
+        """
+        meta = dict(metadata or {}) if isinstance(metadata, dict) else {}
+        group_id = str(meta.get("group_id", "") or "")
+        if not group_id:
+            space = str(meta.get("social_space_id", "") or "")
+            if space.startswith("qq:"):
+                group_id = space[3:]
+        if group_id:
+            return {"kind": "group", "group_id": group_id}
+        if actor:
+            return {"kind": "private", "user_id": str(actor)}
+        return {}
+
     def _record_qq_interaction(self, event: Any, *, familiar: bool) -> Any:
         """QQ message → deterministic SocialInteractionFact (§9/§17/§18).
 
@@ -2457,7 +2803,11 @@ class SandboxRuntime:
             social_space_id=str(event.metadata.get("social_space_id", "") or ""),
             significance=significance,
             external_ids=dict(person.external_ids),  # real handles, never the id
-            metadata={"display_name": person.display_name},
+            metadata={
+                "display_name": person.display_name,
+                # R-18c：这条事实发生在哪个受众里，承诺据此绑定（缺失=未知=不渲染）
+                "audience": self.qq_audience(event.metadata, event.actor_id),
+            },
         )
         task = asyncio.create_task(  # background unless a decision needs it (§19A)
             self.apply_social_interaction(fact, correlation_id=event.correlation_id or "")
@@ -2590,6 +2940,10 @@ class SandboxRuntime:
             level=EventLevel.normal,
             reason=why,
         )
+        # R-30: the action she was doing *is* the one she had agreed to — that promise
+        # is now unkeepable, so record it instead of letting it rot in memory and
+        # suppress the audience proof of every later act she completes.
+        await self._expire_accepted_invitation("interrupted", instance_id=action.id)
         self.current_action = None
 
     # -------------------------------------------------- initiative support
@@ -2898,21 +3252,143 @@ class SandboxRuntime:
         return snapshot
 
     async def _restore(self) -> bool:
-        snapshot = await self.store.latest_snapshot()
-        if snapshot is None:
+        """Restore the world, or refuse loudly (V35-03 D21).
+
+        ``False`` now means one thing only: the snapshot table is empty, so this
+        is a genuinely new world. A damaged world never reaches the seeding path —
+        the newest readable snapshot is used with a ``RESTORE_FALLBACK`` trail, and
+        when nothing is readable the boot is refused instead of silently reseeding
+        over the player's world.
+        """
+        scan = max(1, int(getattr(self.config, "restore_scan_limit", 5)))
+        found = await self.store.snapshot_restore(limit=scan)
+        if found.empty:
+            # "No snapshot rows" alone is NOT a new world: a database that still
+            # carries world traces (phase / bible_version) has had its snapshots
+            # deleted, and reseeding would overwrite a real world (D21).
+            traces = await self._world_traces()
+            if traces:
+                await self.store.state_set(
+                    "snapshot_damaged",
+                    _json({"ids": [], "world_traces": traces, "at": float(self._clock())}),
+                )
+                self._log.error(
+                    "[Sandbox] restore refused: no snapshots but world state exists (%s)",
+                    ", ".join(traces),
+                )
+                raise SnapshotCorrupted("no snapshots but the world state remains", damaged_ids=[])
+            self._log.info("[Sandbox] new world (no snapshot rows, no world state); seeding")
             return False
-        try:
-            self._apply_snapshot(snapshot)
+        damaged: list[tuple[int, str]] = []
+        for row in found.rows:
+            if row.snapshot is None:
+                damaged.append((row.id, row.error))
+                continue
+            try:
+                self._validate_snapshot(row.snapshot)
+            except Exception as exc:  # noqa: BLE001 - a row that cannot apply
+                damaged.append((row.id, f"apply:{type(exc).__name__}"))
+                continue
+            self._apply_snapshot(row.snapshot)
             self._restored = True
-            self._log.info(
-                "[Sandbox] restored (location=%s, action=%s)",
-                self.character.location,
-                self.current_action.definition_id if self.current_action else "-",
-            )
+            if damaged:
+                await self._note_restore_fallback(damaged, row.id, scanned=len(found.rows))
+            else:
+                self._log.info(
+                    "[Sandbox] restored (location=%s, action=%s)",
+                    self.character.location,
+                    self.current_action.definition_id if self.current_action else "-",
+                )
             return True
-        except Exception:  # noqa: BLE001 - bad snapshot → reseed instead of crashing
-            self._log.exception("[Sandbox] snapshot restore failed; will reseed")
+        if bool(getattr(self.config, "reseed_on_unreadable_snapshot", False)):
+            self._log.error(
+                "[Sandbox] reseeded: all %d newest snapshots unreadable and "
+                "reseed_on_unreadable_snapshot is enabled (ids=%s)",
+                len(damaged),
+                [row_id for row_id, _ in damaged],
+            )
             return False
+        await self.store.state_set(
+            "snapshot_damaged",
+            _json({"ids": [row_id for row_id, _ in damaged], "at": float(self._clock())}),
+        )
+        self._log.error(
+            "[Sandbox] restore refused: %d newest snapshots are unreadable (ids=%s)",
+            len(damaged),
+            [row_id for row_id, _ in damaged],
+        )
+        raise SnapshotCorrupted(
+            f"world snapshots unreadable (checked {len(damaged)})",
+            damaged_ids=[row_id for row_id, _ in damaged],
+        )
+
+    async def _world_traces(self) -> list[str]:
+        """``sandbox_state`` keys proving a world existed here (V35-03 D21)."""
+        found: list[str] = []
+        for key in ("phase", "bible_version"):
+            try:
+                if await self.store.state_get(key):
+                    found.append(key)
+            except Exception:  # noqa: BLE001 - an unreadable state row is not "absent"
+                found.append(f"{key}:unreadable")
+        return found
+
+    async def _note_restore_fallback(
+        self, damaged: list[tuple[int, str]], used_id: int, *, scanned: int = 0
+    ) -> None:
+        """A world came back from an older snapshot: say so, and keep the evidence."""
+        newest = damaged[0][0]
+        marker = {
+            "used_snapshot": used_id,
+            "damaged_ids": [row_id for row_id, _ in damaged],
+            "dropped_snapshots": len(damaged),
+            "scanned": scanned,
+            "k": max(1, int(getattr(self.config, "restore_scan_limit", 5))),
+            "at": float(self._clock()),
+        }
+        try:
+            await self.store.state_set("restore_fallback", _json(marker))
+            await self.store.state_set(
+                "snapshot_damaged",
+                _json({"ids": marker["damaged_ids"], "at": marker["at"]}),
+            )
+        except Exception:  # noqa: BLE001 - the marker must not block the restore
+            self._log.debug("[Sandbox] could not persist the restore-fallback marker")
+        self._log.warning(
+            "[Sandbox] RESTORE_FALLBACK used=%s newest_damaged=%s dropped=%d scanned=%d k=%d (%s)",
+            used_id,
+            newest,
+            len(damaged),
+            scanned,
+            marker["k"],
+            ", ".join(f"{row_id}:{why}" for row_id, why in damaged),
+        )
+
+    @staticmethod
+    def _validate_snapshot(snapshot: SandboxSnapshot) -> None:
+        """Prove a snapshot applies *before* mutating the runtime (D21).
+
+        ``SandboxSnapshot`` accepts loosely typed members (e.g. ``objects`` as raw
+        dicts), so a truncated-but-valid JSON payload only explodes while applying.
+        Validating here keeps a bad row from half-applying and lets the restore
+        path fall back to an older one cleanly.
+        """
+        CharacterEntity.model_validate(snapshot.character)
+        if snapshot.action:
+            ActionInstance.model_validate(snapshot.action)
+        for space in snapshot.spaces or []:
+            SpaceNode.model_validate(space)
+        for obj in snapshot.objects or []:
+            WorldObjectItem.model_validate(obj)
+        if snapshot.inventories:
+            from app.sandbox.models import Inventory
+
+            for data in snapshot.inventories.values():
+                Inventory.model_validate(data)
+        for item in snapshot.social_spaces or []:
+            SocialSpace.model_validate(item)
+        for item in snapshot.commissions or []:
+            Commission.model_validate(item)
 
     def _apply_snapshot(self, snapshot: SandboxSnapshot) -> None:
         self.character = CharacterEntity.model_validate(snapshot.character)
@@ -2927,9 +3403,21 @@ class SandboxRuntime:
         if snapshot.spaces:
             self.spaces = SpaceSystem([SpaceNode.model_validate(s) for s in snapshot.spaces])
         if snapshot.objects:
-            self.objects = ObjectSystem(
-                [WorldObjectItem.model_validate(o) for o in snapshot.objects]
-            )
+            # V35-03 D20: a domain is *system* knowledge, not live state — snapshots
+            # written before the field existed must not switch clamping off, so any
+            # object whose payload carries no domain inherits the seed's.
+            seed_bounds = {
+                obj.id: obj.state_bounds for obj in self.seed.objects if obj.state_bounds
+            }
+            restored: list[WorldObjectItem] = []
+            for payload in snapshot.objects:
+                item = WorldObjectItem.model_validate(payload)
+                if not item.state_bounds and item.id in seed_bounds:
+                    item.state_bounds = {
+                        field: list(domain) for field, domain in seed_bounds[item.id].items()
+                    }
+                restored.append(item)
+            self.objects = ObjectSystem(restored)
         if snapshot.inventories:
             from app.sandbox.models import Inventory
 
@@ -2954,6 +3442,9 @@ class SandboxRuntime:
         self.projects = dict(snapshot.projects or self.projects)
         created = snapshot.created_at or float(self._clock())
         self._last_tick = created
+        # V35-04 G8: a doorway leg lasts one tick and is not part of the snapshot, so a
+        # restart in that tick must not resume a stale trip from the restored world.
+        self._doorway = None
 
     # ---------------------------------------------------------- persistence
 
@@ -3050,6 +3541,334 @@ class SandboxRuntime:
             await self.memory.ingest_all(candidates)
         return records
 
+    def _configured_owner_state(self) -> tuple[str, dict[str, str]]:
+        """配置里写的「主人号 → 档案称呼」，**不经过校验**（用于空绑定时识别主人）。
+
+        返回 ``(状态, 映射)``，状态区分三件事（审计 G9214）：
+
+        * ``"none"``——配置读得通，就是没配主人（放行普通 QQ 是安全的）；
+        * ``"ok"``——读到了主人名单（由调用方判断"恰好一位"）；
+        * ``"error"``——**读配置本身失败了**，无法证明这条事实与主人无关。
+
+        以前这两种情况都返回 ``{}``，于是"配置读崩了"被当成"没有主人"直接放行，
+        主人关系照样增长。现在谁也说不清就不放行。
+        """
+        try:
+            from app.config.settings import explicit_core_friends
+
+            names = list(getattr(getattr(self, "seed", None), "core_friend_names", []) or [])
+            raw = dict(explicit_core_friends(self.config, core_names=names))
+        except Exception:  # noqa: BLE001 - 读配置失败 ≠ 没配主人
+            return "error", {}
+        if not raw:
+            return "none", {}
+        return "ok", raw
+
+    def _fact_involves_owner(self, fact: SocialInteractionFact, raw: dict[str, str]) -> bool:
+        """这条事实是不是在讲"配置里的那位主人"（本人或他当前映射到的人物）。"""
+        try:
+            from app.sandbox.relations import person_id_for
+
+            owner_qqs = {str(qq) for qq in (raw or {})}
+            owner_pids = {
+                person_id_for(kind="bible", value=str(name))
+                for name in (raw or {}).values()
+                if str(name or "").strip()
+            }
+        except Exception:  # noqa: BLE001 - 算不出来就按"涉及"处理（宁可少记）
+            return True
+        audience = (fact.metadata or {}).get("audience") or {}
+        actor = str(audience.get("user_id") or "") if isinstance(audience, dict) else ""
+        handles = dict(fact.external_ids or {})
+        if actor and actor in owner_qqs:
+            return True
+        if str(handles.get("qq") or "") in owner_qqs:
+            return True
+        return str(fact.person_id) in owner_pids
+
+    async def _identity_allows_fact(self, fact: SocialInteractionFact) -> bool:
+        """这条事实动到**主人那一位**之前，身份必须站得住（审计 G9145）。
+
+        任何入口（QQ 入站、本机、衍生）在发布事实、改关系、写身份之前都过这里：
+        冲突行不许被"顺手修好"，于是也不会在修好之后恢复受保护召回。
+        非主人的人物照旧（普通 QQ 关系不受影响）；配置里没有主人时不动。
+        """
+        from app.memory.audience import identity_state, owner_learning_binding
+
+        # **同号唯一**（审计 G9422）：一个 QQ 号在人物表里只能有一个主人。解绑
+        # （显式清空或补偿残留空映射）之后配置里没有主人了，旧号会被解析成
+        # ``person_qq_*``；如果档案人物行上仍写着这个号，放行就等于让同一个号
+        # 长出第二个人物——两个「我」。这里在发布事实之前先按库判一次。
+        #
+        # 只拦**要新建临时身份**的那一种（审计 G9562）：落点是 ``person_qq_*``
+        # 且这个号已经有人持有时拒。落点在档案人物（``person_bible_*``）时放行
+        # ——库里可能还有旧版本留下的 ``person_qq_<同一个号>`` 行，那种历史重复
+        # 行不该连主人本人正常说话一起拒掉；遗留行既不清也不改，只作为清理项提示。
+        actor_qq = self._fact_qq(fact)
+        landing = str(fact.person_id)
+        if actor_qq and landing.startswith("person_qq_"):
+            holder_state, holders = await self._qq_holders(actor_qq)
+            if holder_state == "error":
+                self._log.warning("[Sandbox] identity conflict: qq owner unreadable, fact refused")
+                return False
+            foreign = [pid for pid in holders if pid != landing]
+            if foreign:
+                self._log.warning(
+                    "[Sandbox] identity conflict: qq already owned by another person,"
+                    " fact refused (%d holder, landing=%s)",
+                    len(foreign),
+                    "person_qq",
+                )
+                return False
+
+        binding = owner_learning_binding(self)
+        if not binding:
+            # **不能**把"解析不出绑定"当成"没有主人"（G9197）：配置里明明配了主人，
+            # 只是当前身份表/快照不成立。这时涉及主人的事实（本人、以及这个号当前
+            # 落到的旁支人物）一律拒；只有确实没配主人时才放行普通 QQ。
+            state, raw = self._configured_owner_state()
+            if state == "error":
+                # 连原始配置都读不出来：无法证明这条事实与主人无关，按冲突拒绝
+                # （审计 G9214）；普通 QQ 在配置读得通时不受影响。
+                self._log.warning(
+                    "[Sandbox] identity conflict: owner config unreadable, fact refused"
+                )
+                return False
+            if state == "none":
+                return True
+            if len(raw) != 1:
+                # 多位核心好友：不存在"那一位主人"，受保护记忆根本不会产生，
+                # 此时按冲突拒绝只会误伤多核心好友的正常互动。
+                return True
+            # 配置里主人对应的**档案人物行上现在写着哪个号**（审计 G9334）：
+            # 分裂时这一行可能还写着旧号，那个旧号也是同一个「我」——它不能被
+            # 当成陌生路人去新建 person_qq_*。反过来，这一行**读不出来**时不能
+            # 当作"没有旧号"：那正是上一版把旧号放行、重复建人的路径。
+            row_state, row_qq = await self._owner_row_qq_for(raw)
+            if row_state == "error":
+                self._log.warning("[Sandbox] identity conflict: owner row unreadable, fact refused")
+                return False
+            split_qqs = {str(qq) for qq in raw} | ({row_qq} if row_qq else set())
+            fact_qq = self._fact_qq(fact)
+            if self._fact_involves_owner(fact, raw) or (fact_qq and fact_qq in split_qqs):
+                self._log.warning(
+                    "[Sandbox] identity conflict: owner fact refused (binding unresolved)"
+                )
+                return False
+            return True
+        audience = (fact.metadata or {}).get("audience") or {}
+        audience_user = str(audience.get("user_id") or "") if isinstance(audience, dict) else ""
+        handles = dict(fact.external_ids or {})
+        targets_owner = str(fact.person_id) == str(binding.get("person_id") or "")
+        owner_qq = str(binding.get("qq") or "")
+        # 档案主人这一行上现在写着的号（正常时与 owner_qq 相同）。重启后如果磁盘
+        # 配置指新主人、身份行还写着旧号，这里就拿到"旧号"——两个号都是同一个「我」
+        # （审计 G9303）：谁都不许记账、不许顺手建出第二个 person_qq_*。
+        # 读不出来时**不能**当成"没有旧号"（审计 G9334）：那样旧号会被当路人放行，
+        # 于是分裂态下又建出第二个人物。这里按"无法核对"处理。
+        row_state, stale_qq = await self._person_row_qq_state(str(binding.get("person_id") or ""))
+        actor = audience_user or str(handles.get("qq") or "")
+        split_qqs = {qq for qq in (owner_qq, stale_qq) if qq}
+        involves_owner = (
+            targets_owner or actor in split_qqs or str(handles.get("qq") or "") in split_qqs
+        )
+        state = await identity_state(
+            getattr(getattr(self, "store", None), "database", None), binding
+        )
+        if state in ("ok", "init"):
+            return True
+        # 库里还留着旧版本产出的同号 ``person_qq_*`` 行时，identity_state 会因为
+        # "这个号有两个人持有"报 conflict。主人本人落在**规范的档案人物行**上时
+        # 应当照常记账（审计 G9562）：放行，但不碰那行遗留数据。
+        if targets_owner and await self._landing_is_canonical_owner(binding):
+            self._log.warning(
+                "[Sandbox] identity: legacy duplicate qq row ignored for owner landing"
+                " (记账照常；记忆仍不可用)"
+            )
+            return True
+        # 到这里身份已经不成立（conflict / error）。能不能精确判断"这条是不是
+        # 分裂的另一半"，取决于我们读不读得到那一行上写着的号：
+        if row_state == "error":
+            # 读不到 → 说不清谁是那个旧号。此时任何入站都可能是旧号回来建人物，
+            # 一律拒绝（审计 G9334：宁可少记，也不能让同一个人出现两份身份）。
+            self._log.warning(
+                "[Sandbox] identity conflict: owner row unreadable, interaction refused"
+            )
+            return False
+        if not involves_owner:
+            return True  # 能核对，且这条与主人无关（真正的第三方）
+        self._log.warning("[Sandbox] identity conflict: interaction refused state=%s", state)
+        return False
+
+    async def _qq_holders(self, qq: str) -> tuple[str, list[str]]:
+        """库里现在有哪些人物持有这个 QQ 号：``("ok", [person_id...])`` / ``("error", [])``。
+
+        查库失败**不能**返回空列表（审计 G9334/G9422 同型问题）：那会被当成
+        "这个号没人要"，于是又建出第二个人物。读不到就是 ``error``，由调用方拒。
+        """
+        if not qq:
+            return "ok", []
+        database = getattr(getattr(self, "store", None), "database", None)
+        if database is None:
+            return "error", []
+        try:
+            rows = await database.fetchall("SELECT person_id, external_ids FROM sandbox_persons")
+        except Exception:  # noqa: BLE001 - 读不到 ≠ 没人持有
+            return "error", []
+        from app.sandbox.relations import decode_external_ids
+
+        return "ok", [
+            str(row["person_id"])
+            for row in rows
+            if decode_external_ids(row["external_ids"]).get("qq") == str(qq)
+        ]
+
+    async def _person_row_ids_state(self, person_id: str) -> tuple[str, dict[str, str]]:
+        """人物行的双映射：``("ok", ids)`` / ``("missing", {})`` / ``("error", {})``。
+
+        读库失败与"确实没有这一行"必须分开（审计 G9334/G9422 同型问题）。
+        """
+        if not person_id:
+            return "missing", {}
+        database = getattr(getattr(self, "store", None), "database", None)
+        if database is None:
+            return "error", {}
+        try:
+            row = await database.fetchone(
+                "SELECT external_ids FROM sandbox_persons WHERE person_id = ?",
+                (person_id,),
+            )
+        except Exception:  # noqa: BLE001 - 读不到 ≠ 没有
+            return "error", {}
+        if row is None:
+            return "missing", {}
+        from app.sandbox.relations import decode_external_ids
+
+        return "ok", dict(decode_external_ids(row["external_ids"]))
+
+    async def _landing_is_canonical_owner(self, binding: dict[str, Any]) -> bool:
+        """档案人物自己那一行是否**就是**配置说的那个号 + 那个档案称呼（审计 G9562）。
+
+        库里可能还留着旧版本产出的 ``person_qq_<同一个号>`` 行。那种历史重复不该
+        连主人本人正常说话一起拒掉——只要落点这一行本身是对的，就放行；遗留行
+        既不清也不改，只在启动核对里作为清理项提示。
+        """
+        state, ids = await self._person_row_ids_state(str(binding.get("person_id") or ""))
+        if state != "ok":
+            return False
+        return ids.get("qq") == str(binding.get("qq") or "") and ids.get("character_bible") == str(
+            binding.get("name") or ""
+        )
+
+    async def _person_row_qq_state(self, person_id: str) -> tuple[str, str]:
+        """人物行上写的 QQ 号：``("ok", qq)`` / ``("missing", "")`` / ``("error", "")``。
+
+        **读库失败和"确实没有这一行"必须分开**（审计 G9334）：上一版两者都返回
+        空串，于是分裂态下"读不到旧号"被当成"没有旧号"，旧号被当普通路人放行，
+        又建出一个 ``person_qq_*``——同一个人出现两份身份。
+        """
+        if not person_id:
+            return "missing", ""
+        database = getattr(getattr(self, "store", None), "database", None)
+        if database is None:
+            return "error", ""
+        try:
+            row = await database.fetchone(
+                "SELECT external_ids FROM sandbox_persons WHERE person_id = ?",
+                (person_id,),
+            )
+        except Exception:  # noqa: BLE001 - 读不到 ≠ 没有
+            return "error", ""
+        if row is None:
+            return "missing", ""
+        from app.sandbox.relations import decode_external_ids
+
+        return "ok", str(decode_external_ids(row["external_ids"]).get("qq") or "")
+
+    async def _person_row_qq(self, person_id: str) -> str:
+        """只要号（兼容旧调用点）：读不到与没有都返回空串。"""
+        _state, qq = await self._person_row_qq_state(person_id)
+        return qq
+
+    async def _owner_row_qq_for(self, raw: dict[str, str]) -> tuple[str, str]:
+        """配置里那位主人在档案中的人物行上写着的号（空绑定分支用）。"""
+        if len(raw) != 1:
+            return "missing", ""
+        try:
+            from app.sandbox.relations import person_id_for
+
+            _qq, name = next(iter(raw.items()))
+            person_id = person_id_for(kind="bible", value=str(name))
+        except Exception:  # noqa: BLE001 - 算不出人物 id 就无法核对
+            return "error", ""
+        return await self._person_row_qq_state(person_id)
+
+    def _fact_qq(self, fact: SocialInteractionFact) -> str:
+        """这条事实里"说话的人"的 QQ 号（没有就空串）。"""
+        audience = (fact.metadata or {}).get("audience") or {}
+        if isinstance(audience, dict) and audience.get("user_id"):
+            return str(audience["user_id"])
+        return str((fact.external_ids or {}).get("qq") or "")
+
+    async def check_owner_identity(self) -> str:
+        """核对「配置里的主人」与「身份表里写的号」是否一致（审计 G9303）。
+
+        返回 ``ok``（完全一致）/ ``ok_legacy_duplicate``（这一行本身对，但库里
+        还有旧版本留下的同号 ``person_qq_*`` 行：**记账正常、记忆仍不可用**）/
+        ``init``（库里还没有这位人物，合法初始化）/ ``split``（配置与身份行指向
+        不同的号）/ ``no_owner``（没配主人）/ ``unresolved``（配置不成立）。
+
+        启动时调用一次并留日志；入站闸每次都自己再判。
+        ``ok_legacy_duplicate`` **不是** `ok`：受保护记忆的读写门只认
+        ``identity_state == "ok"``，所以这一形态下记忆写入与召回仍然被挡——
+        必须如实报告，不能报成“读写正常”（审计 G9571）。
+        """
+        from app.memory.audience import identity_state, owner_learning_binding
+
+        state, raw = self._configured_owner_state()
+        if state == "error":
+            self._log.warning("[Sandbox] owner identity check: config unreadable")
+            return "unresolved"
+        if state == "none" or len(raw) != 1:
+            return "no_owner"
+        configured_qq, name = next(iter(raw.items()))
+        binding = owner_learning_binding(self)
+        if not binding:
+            self._log.warning("[Sandbox] owner identity check: configured owner cannot be resolved")
+            return "unresolved"
+        database = getattr(getattr(self, "store", None), "database", None)
+        verdict = await identity_state(database, binding)
+        row_state, row_qq = await self._person_row_qq_state(str(binding.get("person_id") or ""))
+        if verdict == "ok":
+            return "ok"
+        if verdict == "init" and row_state == "missing":
+            return "init"
+        if row_state == "error":
+            self._log.warning(
+                "[Sandbox] owner identity check: row unreadable, cannot prove consistency"
+            )
+            return "split"
+        # 只是旧版本留下的同号 person_qq_* 行（这一行本身是对的）：聊天与关系
+        # 记账照常，但**记忆写入与受保护召回仍然被挡**（库内唯一性不过），必须
+        # 报成独立状态，不能报成 "ok" 让人以为一切正常（审计 G9571）。
+        # 那行遗留数据需要**显式清理**，这里只提示、不自动删。
+        if await self._landing_is_canonical_owner(binding):
+            self._log.warning(
+                "[Sandbox] owner identity duplicated: qq held by an extra legacy"
+                " person_qq_* row — 聊天与关系记账正常，但记忆写入与受保护召回仍不可用；"
+                "如需恢复请显式清理那行遗留数据（不会自动删除）"
+            )
+            return "ok_legacy_duplicate"
+        self._log.warning(
+            "[Sandbox] owner identity split: configured=%s row=%s bible=%s state=%s"
+            " — 两个号都不会被记账，也不会新建人物；请重启软件并在设置里重新保存主人",
+            "***" + configured_qq[-2:] if len(configured_qq) > 2 else "***",
+            "***" + row_qq[-2:] if len(row_qq) > 2 else "***",
+            str(name),
+            verdict,
+        )
+        return "split"
+
     async def apply_social_interaction(
         self,
         fact: SocialInteractionFact,
@@ -3063,14 +3882,28 @@ class SandboxRuntime:
         produce RELATIONSHIP_CHANGED; the engine is the only writer of
         relationship state.
         """
+        # 身份闸在**发布事实之前**：冲突行既不改关系、也不产生经历/记忆，
+        # 更不会被后面那句 remember_person 顺手改写（审计 G9145）。
+        if not await self._identity_allows_fact(fact):
+            return None
         published = self.events.publish(
             ET.SOCIAL_INTERACTION,
             source=fact.source,
             target=fact.person_id,
             payload={
                 "interaction_id": fact.interaction_id,
+                # Preserve explicit participant/context claims for the audience
+                # verifier. Do not silently discard an extra actor.
+                "character_id": fact.character_id,
+                "actors": fact.metadata.get("actors", []),
+                # R-18c：承诺据此绑定创建受众（群 / 某个私聊）。
+                "audience": fact.metadata.get("audience", {}),
                 "interaction_type": fact.interaction_type,
                 "significance": fact.significance.value,
+                # 事实的真实来源（``qq`` / ``desktop`` / …）：经历据此记下是哪条
+                # 入口学到的（``ExperienceRecord.external_source``）。以前这里不带
+                # source，两条入口写下的经历都只能记成空串，provenance 分不清来源。
+                "source": fact.source,
                 "social_space_id": fact.social_space_id,
                 "outcome": fact.outcome,
                 # Phase 9 §34-§36: the arrangement material a detector may use —
@@ -3098,6 +3931,141 @@ class SandboxRuntime:
         )
         return state
 
+    async def record_first_party_interaction(
+        self,
+        *,
+        person_id: str,
+        actor_id: str,
+        text: str,
+        message_key: str = "",
+        display_name: str = "",
+        external_ids: dict[str, str] | None = None,
+        correlation_id: str = "",
+    ) -> SocialInteractionFact | None:
+        """第一方（本机「聊天」）的一句话 → 与 QQ 私聊**同结构**的交互事实。
+
+        S5 的口径（Chief 2026-12-12）是「同一条学习链，只是入口不同」，所以这里
+        只做一件事：把本机这一句话交给 ``apply_social_interaction``——与 QQ 收到
+        一条私聊消息走的是**同一个**入口、同一张规则表、同一个上游受众铸造点。
+
+        四条边界，缺一条就不是它了：
+
+        * **只认已验证的唯一主人**：绑定由 :func:`owner_learning_binding` 现场重算
+          ——档案声明了这个称呼、映射恰好一位、这个号解析到 ``person_bible_*``。
+          任一不成立就不记账（返回 ``None``），不看调用方转述的"我是主人"。
+        * **同结构**：交互类型记 ``message_received``（与 QQ 私聊同一档，``direct_chat``
+          在规则表里增量相同但全树没有生产者）；增量走同一张 ``INTERACTION_RULES``，
+          同一句话在哪个入口说，对关系的推动一模一样。
+        * **真实来源**：``source="desktop"``，不冒用 ``qq``；``message_key`` 进 metadata
+          并把 ``interaction_id`` 变成它的确定性哈希——同一条已落库消息重投也只会
+          得到同一个事实 id，审计能对得上，不像随机 id 那样每次都是新的一笔。
+        * **首条不静默跳过**：人物行不存在时，用这个**已验证绑定的号**初始化唯一一份
+          身份（``source='qq'``，``external_ids={"qq": …}``，R-32 保证不会被改源），
+          再把关系行交给 ``ensure`` 建——绝不会多出第二个人物或第二条关系。
+
+        记账失败只记日志、返回 ``None``：她没有因为「记不住账」就该说不出话。
+        """
+
+        from app.memory.audience import identity_state, owner_learning_binding
+
+        binding = owner_learning_binding(self)
+        if not binding:
+            # 未验证 / 不唯一 / 解析不到档案人物：**零学习**。聊天照常，但这一句
+            # 不产生关系、经历与记忆（审计 G9039 的要求）。
+            return None
+        if str(binding.get("person_id") or "") != str(person_id) or str(
+            binding.get("qq") or ""
+        ) != str(actor_id):
+            # 调用方说的主人和运行时自己算出来的不是同一个：宁可零学习。
+            self._log.warning("[Sandbox] first-party interaction refused: binding mismatch")
+            return None
+        database = getattr(getattr(self, "store", None), "database", None)
+        state = await identity_state(database, binding)
+        if state not in ("ok", "init"):
+            # conflict / error：不改身份、不学、不产生受保护记忆（审计 G9145）。
+            self._log.warning("[Sandbox] first-party interaction refused: identity state=%s", state)
+            return None
+        try:
+            row = await self.relationships_dyn.person_row(str(person_id))
+        except Exception as exc:  # noqa: BLE001 - 查库出错 ≠ 这个人不存在
+            self._log.warning(
+                "[Sandbox] first-party interaction refused: identity read failed type=%s",
+                type(exc).__name__,
+            )
+            return None
+        if row is None:
+            if state != "init":
+                # 没有行却不是 init（比如这个号已被别人占着）：绝不新建第二个人。
+                self._log.warning("[Sandbox] first-party interaction refused: init not allowed")
+                return None
+            # 真正空库首条：按已验证绑定初始化**唯一**一份身份与关系。
+            # 双映射（qq + character_bible）保留"这个号 = 档案里的这位"的完整证据。
+            await self.relationships_dyn.remember_person(
+                str(person_id),
+                display_name=display_name or str(binding.get("name") or ""),
+                external_ids={
+                    "qq": str(actor_id),
+                    "character_bible": str(binding.get("name") or ""),
+                },
+                source="qq",
+            )
+            try:
+                row = await self.relationships_dyn.person_row(str(person_id))
+            except Exception:  # noqa: BLE001
+                row = None
+            if row is None:
+                return None
+        elif state != "ok":
+            # 已有行**只核对、不修复**（审计 G9145）：缺映射或写错就是冲突，
+            # 拒绝学习/召回；只有明确的设置换绑才允许改身份行。这里以前会
+            # 顺手"修好"，等于把冲突转成授权，已删除。
+            self._log.warning("[Sandbox] first-party interaction refused: identity conflict")
+            return None
+
+        handles = dict(external_ids or {})
+        if not handles:
+            handles = dict(row.get("external_ids") or {})
+        key = str(message_key or "").strip()
+        interaction_id = (
+            f"si_{hashlib.sha1(key.encode('utf-8')).hexdigest()[:12]}"  # noqa: S324 - 幂等键
+            if key
+            else ""
+        )
+        fact = SocialInteractionFact.create(
+            **({"interaction_id": interaction_id} if interaction_id else {}),
+            character_id=self.character_id,
+            person_id=str(person_id),
+            interaction_type="message_received",
+            source="desktop",
+            timestamp=float(self._clock()),
+            social_space_id="",
+            significance=classify_significance(
+                text, interaction_type="message_received", core_person=True
+            ),
+            external_ids=handles,
+            metadata={
+                "display_name": display_name or str(row.get("display_name", "") or ""),
+                # R-18c：这条事实发生在"与主人私聊"这个受众里，承诺据此绑定。
+                "audience": {"kind": "private", "user_id": str(actor_id)},
+                # 入口留痕：只用于证据与 provenance，不进任何对内文。
+                "channel": "local",
+                "message_key": key,
+            },
+        )
+        try:
+            await self.apply_social_interaction(fact, correlation_id=correlation_id)
+            # 跨过里程碑时经历/记忆要当场落库，不能等她下一轮才想起来。
+            await self.flush_experiences()
+        except Exception as exc:  # noqa: BLE001 - bookkeeping never breaks the conversation
+            # 只记固定事件与异常类型：这条路径的入参里有他这句话（可能带链接），
+            # 堆栈与异常原文都可能把它带进日志（S4 日志卫生口径）。
+            self._log.warning(
+                "[Sandbox] first-party interaction could not be applied type=%s",
+                type(exc).__name__,
+            )
+            return None
+        return fact
+
     async def conversation_turn(
         self,
         *,
@@ -3110,6 +4078,10 @@ class SandboxRuntime:
         correlation_id: str = "",
         mode_ceiling: str = "reply",
         action_candidates: list[str] | None = None,
+        request_scope: Any = None,
+        shared_context: Any = None,
+        media_context: str = "",
+        sticker_candidates: list[dict[str, str]] | None = None,
     ) -> ConversationResponse:
         """One conversational response for this message (Phase 12).
 
@@ -3128,6 +4100,10 @@ class SandboxRuntime:
             correlation_id=correlation_id,
             mode_ceiling=mode_ceiling,
             action_candidates=action_candidates,
+            request_scope=request_scope,
+            shared_context=shared_context,
+            media_context=media_context,
+            sticker_candidates=sticker_candidates,
         )
 
     def commit_conversation_response(self, response: ConversationResponse) -> ConversationResponse:
@@ -3153,7 +4129,11 @@ class SandboxRuntime:
             return None
 
     async def cognitive_context(
-        self, *, query: str = "", relationship_target: str = ""
+        self,
+        *,
+        query: str = "",
+        relationship_target: str = "",
+        audience: Any = None,
     ) -> CognitiveContext:
         """Read-only view for one chat turn (Phase 5 §25).
 
@@ -3161,7 +4141,9 @@ class SandboxRuntime:
         never mutates anything and never calls an LLM. Retrieval failure
         degrades to an empty layer, never to a broken chat (§33).
         """
-        return await self.cognition.build(query=query, relationship_target=relationship_target)
+        return await self.cognition.build(
+            query=query, relationship_target=relationship_target, audience=audience
+        )
 
     async def build_continuity(self) -> ContinuitySnapshot:
         """Generate (and persist) the read-model continuity snapshot (§23).
@@ -3346,6 +4328,55 @@ class SandboxRuntime:
                 reason="commission_delivered",
             )
 
+    def _stock_container(self, room: list[Any]) -> Any:
+        """Which container's stock the world line reports right now (V35-04 IN2).
+
+        The old rule was "the first container in this room", which in this flat is
+        always the fridge — so 猫粮碗 could never appear (``IN2``/``PT6`` had no
+        reachable consumer at all). The pick is *need relevance*, never "list every
+        container": what she is doing right now wins, then the contents that feed the
+        most pressed need, then the pet's own food source while the cat matters.
+        A calm room with nothing relevant still reports the first stocked container,
+        exactly as before, so nothing got quieter by accident.
+        """
+        definition = self.actions.definition(self.current_action)
+        pressures = {key: float(self.needs.pressure(key)) for key in self.needs.all()}
+        pet_hunger = float(self.pet.hunger) if self.pet is not None else 0.0
+        pet_key = self._pet_food[0] if self._pet_food else ""
+        pet_effects = bool(
+            definition is not None
+            and (
+                "pet" in {str(tag) for tag in definition.tags}
+                or any(str(key).startswith("pet:") for key in definition.effects)
+            )
+        )
+        best: tuple[float, Any] | None = None
+        fallback: Any = None
+        for obj in room:
+            key = str(getattr(obj, "inventory_key", "") or "")
+            inventory = self.inventories.all().get(key) if key else None
+            if inventory is None or not inventory.items:
+                continue
+            if fallback is None:
+                fallback = obj
+            score = 0.0
+            if definition is not None and key in definition.consumes:
+                score += 3.0  # she is using this very container
+            for action in self.actions.definitions.values():
+                if key not in action.consumes:
+                    continue
+                for need_key, relief in action.need_relief.items():
+                    score += float(relief) * pressures.get(need_key, 0.0)
+            if pet_key and key == pet_key:
+                score += 0.6 * pressures.get("pet_care", 0.0) + 0.4 * pet_hunger
+                if pet_effects:
+                    score += 2.0  # feeding / watching the cat: the bowl is the subject
+            if best is None or score > best[0] + 1e-9:
+                best = (score, obj)
+        if best is not None and best[0] > 0.0:
+            return best[1]
+        return fallback
+
     # -------------------------------------------------------- context output
 
     def context(self) -> dict[str, Any]:
@@ -3367,6 +4398,24 @@ class SandboxRuntime:
         pieces = [f"现在她在{location}"]
         if action_line:
             pieces.append(f"正在{action_line}")
+        # V35-03 §2: factual phrases only. Both clauses below are things she could name
+        # out loud — the room's objects and the stock of a container that is right
+        # there — and each is attributable to a ``U1`` item (OB*/IN*). No need values,
+        # no revisions, no debug fields: the prompt trace stays item-accountable.
+        here = [
+            obj.name
+            for obj in self.objects.in_space(self.character.location)
+            if str(getattr(obj, "name", "") or "").strip()
+        ]
+        if here:
+            pieces.append("这里有" + "、".join(here[:4]))
+        container = self._stock_container(self.objects.in_space(self.character.location))
+        if container is not None:
+            stock = list(self.inventories.all()[container.inventory_key].items.items())[:4]
+            if stock:
+                pieces.append(
+                    f"{container.name}里有" + "、".join(f"{item}×{count}" for item, count in stock)
+                )
         pet = self.pet_system.prompt_line() if self.pet_system else ""
         project = next(iter(self.projects.values()), None)
         goal = ""

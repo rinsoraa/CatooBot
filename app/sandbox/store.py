@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from dataclasses import dataclass
 from typing import Any
 
 from app.sandbox.bible import CharacterBible
@@ -18,6 +19,50 @@ from app.sandbox.models import (
     SandboxEventRecord,
     SandboxSnapshot,
 )
+
+
+@dataclass(frozen=True)
+class SnapshotRow:
+    """One ``sandbox_snapshots`` row as seen by the restore path (V35-03 D21).
+
+    ``snapshot is None`` means the row *exists* but could not be decoded — that is
+    corruption, not absence. Keeping the two apart is the whole point: an empty
+    table is a legitimate new world, an undecodable row is a world that was there
+    and must not be silently replaced by a fresh seed.
+    """
+
+    id: int
+    snapshot: SandboxSnapshot | None
+    error: str = ""
+
+
+@dataclass(frozen=True)
+class SnapshotRestore:
+    """What the restore path actually found (V35-03 D21)."""
+
+    rows: tuple[SnapshotRow, ...] = ()
+
+    @property
+    def empty(self) -> bool:
+        """No rows at all — a brand-new database, the only legal reseed case."""
+        return not self.rows
+
+    @property
+    def damaged_ids(self) -> list[int]:
+        return [row.id for row in self.rows if row.snapshot is None]
+
+
+class SnapshotCorrupted(RuntimeError):
+    """Snapshot rows exist but none of them can be restored (V35-03 D21).
+
+    Raised instead of returning ``None`` so the boot path fails closed: the world
+    was there and is unreadable, so starting a fresh one would destroy it. The
+    damaged rows are never deleted — they are the evidence.
+    """
+
+    def __init__(self, message: str, *, damaged_ids: list[int]) -> None:
+        super().__init__(message)
+        self.damaged_ids = damaged_ids
 
 
 def _json_dumps(value: Any) -> str:
@@ -334,20 +379,43 @@ class SandboxStore:
             logger.exception("[Sandbox] snapshot save failed")
 
     async def latest_snapshot(self) -> SandboxSnapshot | None:
+        """Newest readable snapshot, or None when the table is empty.
+
+        Kept for read-only callers; the boot path uses :meth:`snapshot_restore`
+        so it can tell "no world yet" from "the world is unreadable" (D21).
+        """
+        found = await self.snapshot_restore(limit=1)
+        return found.rows[0].snapshot if found.rows else None
+
+    async def snapshot_restore(self, *, limit: int = 5) -> SnapshotRestore:
+        """Newest ``limit`` snapshot rows, decoded where possible (V35-03 D21).
+
+        Row-level failures are *reported*, never converted into "no snapshot":
+        the caller decides whether a damaged row means fall back (older row) or
+        refuse to boot. An empty result is the only "no world yet" signal.
+        """
         if not self.available:
-            return None
+            return SnapshotRestore()
         try:
-            row = await self._db.fetchone(
-                "SELECT data FROM sandbox_snapshots ORDER BY id DESC LIMIT 1"
+            rows = await self._db.fetchall(
+                "SELECT id, data FROM sandbox_snapshots ORDER BY id DESC LIMIT ?", (int(limit),)
             )
-        except Exception:  # noqa: BLE001
-            return None
-        if row is None:
-            return None
-        try:
-            return SandboxSnapshot.model_validate(json.loads(row["data"]))
-        except (TypeError, ValueError):
-            return None
+        except Exception:  # noqa: BLE001 - a listing failure is not "no snapshot"
+            raise
+        out: list[SnapshotRow] = []
+        for row in rows or []:
+            row_id = int(row["id"])
+            try:
+                payload = json.loads(row["data"])
+                out.append(SnapshotRow(id=row_id, snapshot=SandboxSnapshot.model_validate(payload)))
+            except (TypeError, ValueError) as exc:
+                logger.warning(
+                    "[Sandbox] snapshot row %s is unreadable (%s) — kept for forensics",
+                    row_id,
+                    type(exc).__name__,
+                )
+                out.append(SnapshotRow(id=row_id, snapshot=None, error=f"{type(exc).__name__}"))
+        return SnapshotRestore(rows=tuple(out))
 
     # -------------------------------------------------- social / commissions
 
@@ -453,24 +521,26 @@ class SandboxStore:
 
     # ------------------------------------------------- experiences (Phase 4)
 
-    @property
-    def database(self) -> Any:
-        """The shared Database handle (memory foundation reuses the same store)."""
-        return self._db
-
     async def save_experience(self, record: Any) -> str:
         """One ExperienceRecord row; idempotent per (character, episode) (§10.1 §7).
 
         Returns ``"inserted" | "existing" | "unavailable"``. The idempotency
         guarantee is the database's unique index on ``(character_id,
-        episode_key)`` — the read-back afterwards only *reports* which side of
-        it this call landed on, it never decides whether to write.
+        episode_key)`` (and on ``id``); this method only *reports* which side of
+        it the call landed on, it never decides whether to write.
+
+        R-13：报告**必须**来自数据库的真实影响行数（``execute_rowcount``）。
+        旧实现用"事后读回的 id 是不是我这条"推断，于是同 id 重投必然报
+        ``inserted``——那一行根本没写进去；无 ``episode_key`` 的分支更直接无条件报
+        ``inserted``。结果是调用方的 ``duplicate_episodes_skipped`` 永远偏低，
+        把"重放"记成"新写入"。两条分支现在同一语义：写了 ≥1 行就是 ``inserted``，
+        因冲突一行没写就是 ``existing``。
         """
         if not self.available:
             return "unavailable"
         episode_key = str(getattr(record, "episode_key", "") or "")
         try:
-            await self._db.execute(
+            affected = await self._db.execute_rowcount(
                 """INSERT INTO sandbox_experiences
                        (id, character_id, kind, summary, importance, location, actors,
                         source_event_ids, causation_id, correlation_id, action_id,
@@ -500,17 +570,8 @@ class SandboxStore:
         except Exception:  # noqa: BLE001 - memory bookkeeping must never break the world
             logger.debug("[Sandbox.Store] experience write failed", exc_info=True)
             return "unavailable"
-        if not episode_key:
-            # no episode identity: the id is the only key, so this call either
-            # wrote its own row or found it already there
-            return "inserted"
-        row = await self._db.fetchone(
-            "SELECT id FROM sandbox_experiences WHERE character_id = ? AND episode_key = ?",
-            (record.character_id, episode_key),
-        )
-        if row is None:
-            return "unavailable"
-        return "inserted" if str(row["id"]) == str(record.id) else "existing"
+        # 两条分支同一判据：影响行数只回答"写没写"，与有无 episode_key 无关。
+        return "inserted" if affected > 0 else "existing"
 
     async def recent_experiences(
         self, *, character_id: str = "", limit: int = 20, min_importance: float = 0.0
@@ -726,6 +787,31 @@ class SandboxStore:
             )
         except Exception:  # noqa: BLE001
             logger.exception("[Sandbox] state set failed: %s", key)
+
+    @property
+    def database(self) -> Any:
+        """只读句柄：给"查库复核身份"这类调用方用（不暴露写入口）。"""
+        return self._db
+
+    async def claim_once(self, key: str, *, value: str = "1") -> bool:
+        """原子认领一个键：第一次 True，之后 False。
+
+        判据是 ``INSERT OR IGNORE`` 的**影响行数**，不是"先查后写"——后者在
+        并发或重投下会两次都判成"没学过"。用在「同一条已落库消息只学一次」上：
+        同一条消息重复处理只计一次，两次独立发言的键不同（各带自己的行 id），
+        不会被误去重。
+        """
+        if not self.available:
+            return True  # 没有库就没有持久去重：宁可照常学，也不静默丢掉
+        try:
+            rows = await self._db.execute_rowcount(
+                "INSERT OR IGNORE INTO sandbox_state (key, value, updated_at) VALUES (?, ?, ?)",
+                (key, value, float(self._clock())),
+            )
+        except Exception:  # noqa: BLE001
+            logger.warning("[Sandbox] learning claim failed")
+            return False  # 认领出错按"已认领"处理：宁可不学，也不重复学
+        return int(rows or 0) > 0
 
     # ----------------------------------------------------------------- bible
 

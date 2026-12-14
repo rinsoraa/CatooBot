@@ -6,8 +6,9 @@
 
 诚实说明：
 
-* ``preview_url`` 恒为 ``null`` —— 项目里没有可服务贴纸文件的静态路由，
-  这里不伪造一个（前端用 file/file_name 自行映射或后续加路由）；
+* ``preview_url`` 指向 ``/api/v1/stickers/<id>/image``（同源、走登录 cookie），
+  由这个模块把库里的字节读出来；文件不在库目录里时该路由回 404
+  ``media.sticker_file_missing``，``preview_url`` 仍会给——由前端按 404 显示占位；
 * 贴纸状态里的 "delete" 落成既有库的 ``archived``（可回溯），不是物理删除；
 * ``reindex`` 的 ``added``/``updated`` 无法从 ``scan()`` 的计数中诚实拆分，
   返回 ``null``；``removed`` 恒为 0（扫描从不移除记录）。
@@ -96,18 +97,57 @@ class MediaApiRoutes(WebContext):
             request=request,
         )
 
+    async def _v1_sticker_image(self, request: web.Request) -> web.StreamResponse:
+        """表情的图片字节本身（``preview_url`` 指向这里）。
+
+        只读、同源、走登录 cookie；路径由 Service 解析，**不接受调用方给路径**
+        （否则这里就成了任意文件读取）。文件不在库目录时 404 而不是空图——
+        空图会让界面以为"她有这么一张表情"。
+        """
+        sticker_id = str(request.match_info["sticker_id"])
+        service = self._sticker_admin
+        row = await service.sticker(sticker_id)
+        if row is None:
+            raise not_found(f"贴纸不存在：{sticker_id}", code="media.sticker_unknown")
+        path = service.sticker_file(row)
+        if path is None:
+            raise not_found(
+                "这张表情的文件不在库里（可能被移动或删除）",
+                code="media.sticker_file_missing",
+            )
+        return web.FileResponse(
+            path,
+            headers={"Cache-Control": "private, max-age=86400"},
+        )
+
     async def _v1_stickers_reindex(self, request: web.Request) -> web.Response:
         service = self._sticker_admin
         if service.media is None or not service.available:
             raise unavailable("表情库未启用", code="media.unavailable")
         state = await service.reindex()
+        # ``state`` 现在既有计数也有明细（``rejected_reasons`` / ``rejected_files``），
+        # 不能再对 values() 求和——那两个是 dict/list，int() 会直接抛 500。
+        counters = ("done", "failed", "duplicate", "rejected")
         return ok(
             {
-                # scan() 只回 {pending/analyzing/done/failed/duplicate}
-                "scanned": sum(int(value) for value in state.values()) if state else 0,
+                "scanned": sum(int(state.get(key) or 0) for key in counters) if state else 0,
                 "added": None,  # scan() 不区分新增与重扫
                 "updated": None,
                 "removed": 0,  # 扫描从不移除记录
+                # 被挪进 rejected/ 的原因：``rejected`` 是逐条明细（字段名按前端约定
+                # ``{file, reason}``，另带 ``moved`` 说明文件是否真的搬走了），
+                # ``rejected_reasons`` 是分类计数 {"not_an_image": 2, "empty_file": 1}。
+                "rejected": [
+                    {
+                        "file": item.get("name") or "",
+                        "reason": item.get("reason") or "",
+                        "moved": bool(item.get("moved")),
+                    }
+                    for item in (state.get("rejected_files") or [])
+                ]
+                if state
+                else [],
+                "rejected_reasons": dict(state.get("rejected_reasons") or {}) if state else {},
                 "state": state,
             },
             request=request,
@@ -161,6 +201,10 @@ class MediaApiRoutes(WebContext):
     def _register_v1_media(self, app: web.Application) -> None:
         wrap = json_endpoint
         app.router.add_get(f"{API_PREFIX}/stickers", wrap(self._v1_stickers))
+        # 图片字节：不是 JSON，但仍走同一层异常翻译（ApiError → 404 信封）。
+        app.router.add_get(
+            f"{API_PREFIX}/stickers/{{sticker_id}}/image", wrap(self._v1_sticker_image)
+        )
         app.router.add_post(f"{API_PREFIX}/stickers/reindex", wrap(self._v1_stickers_reindex))
         app.router.add_post(
             f"{API_PREFIX}/stickers/{{sticker_id}}/{{action}}", wrap(self._v1_sticker_action)
@@ -173,14 +217,30 @@ class MediaApiRoutes(WebContext):
 
 
 def _sticker_item(row: dict[str, Any]) -> dict[str, Any]:
-    """Service row → contract item（preview_url 无真实路由，恒为 null）。"""
+    """Service row → contract item。
+
+    ``preview_url`` 现在是真路由（同源相对路径）。仍带 ``valid``：文件被别人删掉时
+    路由回 404，前端据此显示占位，而不是把破图当成她的表情。
+    """
     emotion = list(row.get("emotion_tags") or [])
     intent = list(row.get("intent_tags") or [])
+    usage_scenes = list(row.get("usage_scenes") or [])
+    # 中文标签优先取服务层算好的那份（它与 USAGE_SCENES 同源），这里不重复维护一张表
+    usage_labels = [str(item) for item in (row.get("usage_labels") or [])]
+    sticker_id = str(row.get("id") or "")
     return {
         "sticker_id": row.get("id"),
         "file": row.get("file") or None,
         "file_name": row.get("file_name") or "",
-        "preview_url": None,
+        # 详情面板要的四样：名字、描述（识图结果）、情绪、适合的场合。
+        # ``file_name`` 保留给"技术上的真文件名"，``display_name`` 才是她叫这张的名字。
+        "display_name": row.get("display_name") or row.get("file_name") or "",
+        "description": row.get("description") or "",
+        # 用途：id 供程序判断、labels 供界面显示；**不是** scene_tags（那是画面里的地点）
+        "usage_scenes": usage_scenes,
+        "usage_labels": usage_labels,
+        "scene_tags": list(row.get("scene_tags") or []),
+        "preview_url": (f"{API_PREFIX}/stickers/{sticker_id}/image" if sticker_id else None),
         "emotion": emotion[0] if emotion else "",
         "emotion_tags": emotion,
         "intent": intent[0] if intent else "",

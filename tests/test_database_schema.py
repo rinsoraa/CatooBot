@@ -117,7 +117,9 @@ class TestResetScope:
                 " VALUES (1, 'm', 3, 1, ?, 1.0, 0, 0)",
                 (array("d", [0.1, 0.2, 0.3]).tobytes(),),
             )
-            manager = CharacterLifecycleManager(db, backup_dir=tmp_path / "backup")
+            manager = CharacterLifecycleManager(
+                db, backup_dir=tmp_path / "backup", offline_maintenance=True
+            )
             result = await manager.reset_character(confirm=True)
             assert result["ok"] is True
             assert (await db.fetchone("SELECT COUNT(*) AS n FROM memories"))["n"] == 0

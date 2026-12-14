@@ -53,10 +53,14 @@ SOURCES = (
 
 TEMPORAL_SCOPES = ("long_term", "short_term", "event")
 
-SCOPES = ("user", "group", "character", "global")
+SCOPES = ("user", "group", "character", "global", "desktop")
 
 # Relation names used in ``memory_relations`` (spec v0.5 §8 — not a full graph).
 RELATION_TYPES = ("related_to", "supersedes", "caused_by", "conflicts_with", "compressed_from")
+
+#: §15 r2 的极性封闭集合。缺省 ``unknown`` = "没标注" = 不可比、并存；
+#: 不许引入第四种值，也不许拿它当"中性偏好"来合并。
+POLARITIES = ("positive", "negative", "unknown")
 
 
 def scope_key(scope: str, ref: str) -> str:
@@ -99,6 +103,17 @@ class Memory(BaseModel):
     #: deterministic identity for de-duplication (§15)
     dedupe_key: str = ""
 
+    # V35-04 C.4 §15 r2：冲突四键。**空串 / "unknown" 表示"没标注"**，
+    # 没标注的记忆按规格是"不可比 → 并存"，绝不允许被猜成某个值。
+    #: 这条讲的是谁/什么（``user:<id>`` / ``group:<id>`` / ``character`` / ``world`` / ""）
+    subject_key: str = ""
+    #: 这条讲的是哪一类属性（§15 的封闭词表 v1；空串 = 不可比）
+    predicate: str = ""
+    #: 属性指向的对象，最小归一（去空白/小写/去量词标点），不做同义词合并
+    object: str = ""
+    #: 正反极性；缺省 ``unknown``（缺省时按规格"并存"，不许猜）
+    polarity: str = "unknown"
+
     @field_validator("category")
     @classmethod
     def _valid_category(cls, value: str) -> str:
@@ -126,6 +141,17 @@ class Memory(BaseModel):
         if value not in LAYERS:
             raise ValueError(f"Invalid memory layer: {value!r} (expected one of {LAYERS})")
         return value
+
+    @field_validator("polarity")
+    @classmethod
+    def _valid_polarity(cls, value: str) -> str:
+        """§15 r2：``positive`` / ``negative`` / ``unknown``，其余一律落到 unknown。
+
+        不抛错的原因：抽取是模型驱动的，它偶尔会给出奇怪的值；宁可这条降级成
+        "没标注 → 不可比 → 并存"，也不能让一次抽取把整轮记忆写入炸掉。
+        """
+        text = str(value or "").strip().lower()
+        return text if text in POLARITIES else "unknown"
 
     @field_validator("status")
     @classmethod

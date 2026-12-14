@@ -81,6 +81,7 @@ def build_objects(seed: CharacterWorldSeed) -> list[WorldObjectItem]:
             kind=obj.kind,
             interactions=list(obj.interactions),
             state=dict(obj.state),
+            state_bounds={field: list(domain) for field, domain in obj.state_bounds.items()},
             inventory_key=obj.inventory_key,
             tags=list(obj.tags),
         )

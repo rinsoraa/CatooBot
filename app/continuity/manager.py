@@ -26,6 +26,12 @@ from app.continuity.models import (
     SharedExperience,
     SharedExperienceType,
 )
+from app.continuity.scope import (
+    ContinuityContextEntry,
+    ContinuityContextView,
+    ContinuityScope,
+    ContinuityVisibility,
+)
 from app.continuity.store import ContinuityStore
 
 # Trivial exchanges never reach continuity (v1.2 §111).
@@ -74,6 +80,7 @@ class ContinuityManager:
         # Usable without start(): fresh state until load_state() replaces it.
         self._state: CharacterContinuityState = CharacterContinuityState()
         self._profiles: dict[str, InteractionProfile] = {}
+        self._context_lock = asyncio.Lock()
 
     # ------------------------------------------------------------------ load
 
@@ -86,6 +93,143 @@ class ContinuityManager:
 
     async def reload(self) -> None:
         self._state = await self.store.load_state()
+        self._profiles.clear()
+
+    async def record_context(
+        self,
+        field: str,
+        value: str,
+        *,
+        scope: ContinuityScope | None = None,
+        visibility: ContinuityVisibility = ContinuityVisibility.UNKNOWN_LEGACY_STATE,
+        authorized_scopes: tuple[str, ...] = (),
+        source: str = "",
+        ttl_seconds: float | None = None,
+        provenance: dict[str, str] | None = None,
+    ) -> bool:
+        """Trusted application writer. Never infer a grant from message text.
+
+        Reuses the existing settings JSON, with no database migration. Existing
+        unlabelled strings stay intact and are never used as a fallback.
+        """
+        fields = {
+            "current_interest",
+            "current_focus",
+            "unfinished_thought",
+            "recent_emotion",
+            "last_response_context",
+            "next_natural_direction",
+            "recent_event",
+            "open_loop",
+            "shared_experience",
+        }
+        if field not in fields or not isinstance(value, str) or not value or not source:
+            return False
+        if visibility == ContinuityVisibility.UNKNOWN_LEGACY_STATE:
+            return False
+        if visibility == ContinuityVisibility.PUBLIC_CHARACTER_STATE:
+            if scope is not None or authorized_scopes or field == "last_response_context":
+                return False
+            scopes: tuple[str, ...] = ()
+        elif visibility == ContinuityVisibility.AUTHORIZED_SHARED_MEMORY:
+            scopes = tuple(dict.fromkeys(authorized_scopes))
+            if not scopes or any(
+                not re.fullmatch(r"(?:private|group):[1-9][0-9]{0,19}", key) for key in scopes
+            ):
+                return False
+        else:
+            if scope is None or not scope.is_valid() or authorized_scopes:
+                return False
+            expected = (
+                ContinuityVisibility.GROUP_CONVERSATION
+                if scope.group_id is not None
+                else ContinuityVisibility.PRIVATE_CONVERSATION
+            )
+            if visibility != expected:
+                return False
+            scopes = (scope.session_id,)
+        now = float(self._clock())
+        ttl = (
+            ttl_seconds
+            if ttl_seconds is not None
+            else self.store._config.current_interest_ttl_hours * 3600
+        )
+        if ttl <= 0:
+            return False
+        entry = ContinuityContextEntry(
+            field=field,
+            value=value[:240],
+            visibility=visibility,
+            scopes=scopes,
+            source=source,
+            updated_at=now,
+            expires_at=now + ttl,
+            provenance={str(k): str(v) for k, v in (provenance or {}).items() if str(v)},
+        )
+        async with self._context_lock:
+            retained = [
+                old
+                for old in self.state.context_entries
+                if old.expires_at > now
+                and not (
+                    old.field == field
+                    and old.scopes == scopes
+                    and old.visibility == visibility
+                    and field != "recent_event"
+                )
+            ]
+            self.state.context_entries = [*retained[-127:], entry]
+            await self.store.save_state(self.state)
+        return True
+
+    async def context_for(
+        self, scope: ContinuityScope | None, *, query: str = "", read_only: bool = False
+    ) -> ContinuityContextView | None:
+        """Return a detached immutable snapshot for a validated request only."""
+        if not isinstance(scope, ContinuityScope) or not scope.is_valid():
+            return None
+        now = float(self._clock())
+        # Snapshot before awaits; immutable entries cannot be changed by another turn.
+        visible = tuple(e for e in self.state.context_entries if e.visible_to(scope, now))
+        scalar: dict[str, str] = {}
+        events: list[str] = []
+        loops: list[str] = []
+        shared: list[str] = []
+        for entry in visible:
+            if entry.field == "recent_event":
+                events.append(entry.value)
+            elif entry.field == "open_loop":
+                loops.append(entry.value)
+            elif entry.field == "shared_experience":
+                shared.append(entry.value)
+            elif entry.field in {
+                "current_interest",
+                "current_focus",
+                "unfinished_thought",
+                "recent_emotion",
+                "last_response_context",
+                "next_natural_direction",
+            }:
+                scalar[entry.field] = entry.value
+        # Only newly scope-keyed rows: old numeric user ids never get guessed as
+        # private or group ownership. Their stored values are not deleted.
+        loops.extend(
+            loop.summary
+            for loop in await self.store.open_loops(read_only=read_only)
+            if loop.scope_key == scope.storage_key
+        )
+        experiences = await self.recall_shared(scope, query)
+        shared.extend(exp.summary for exp in experiences)
+        profile = (await self._profile(scope.profile_key)).model_copy(deep=True)
+        profile.decay(now)
+        return ContinuityContextView(
+            scope=scope,
+            **scalar,
+            recent_events=tuple(events[-3:]),
+            open_loops=tuple(dict.fromkeys(loops))[:3],
+            shared_experiences=tuple(dict.fromkeys(shared))[:3],
+            profile_json=profile.model_dump_json(),
+        )
 
     # ------------------------------------------------------- micro events (v1.2 §98)
 
@@ -114,12 +258,23 @@ class ContinuityManager:
 
     # -------------------------------------------------- incoming message gate (v1.2 §112)
 
-    async def observe_message(self, user_id: str, text: str, *, session_id: str) -> None:
+    async def observe_message(
+        self,
+        user_id: str,
+        text: str,
+        *,
+        session_id: str,
+        group_id: str | int | None = None,
+        is_group: bool = False,
+    ) -> None:
         """Cheap gate after a user message; may create open loops / candidates.
         Runs inline but is SQL-only — no model calls, no blocking work."""
         if not text or _TRIVIAL.match(text.strip()):
             return
         now = float(self._clock())
+        scope = ContinuityScope.resolve(session_id, user_id, group_id=group_id, is_group=is_group)
+        if scope is None:
+            return
 
         if _OPEN_LOOP_CUES.search(text) and len(text) >= 6:
             await self._ensure_open_loop(
@@ -129,13 +284,13 @@ class ContinuityManager:
                     if session_id.startswith("private:")
                     else OpenLoopType.plan
                 ),
-                scope_key=f"user:{user_id}" if user_id else "",
+                scope_key=scope.storage_key,
                 source="user_mentioned_unfinished",
                 confidence=0.55,
             )
 
         if _SHARED_CUES.search(text) and len(text) >= 8:
-            await self._candidate_shared_experience(user_id, text, now)
+            await self._candidate_shared_experience(scope.storage_key, text, now)
 
         # interests: user talks about something → curiosity/interest bump (v1.2 §47)
         if _QUESTION_CUE.search(text):
@@ -159,11 +314,38 @@ class ContinuityManager:
     async def _update_after_reply(self, turn: Any, decision: Any, reply: str) -> None:
         now = float(self._clock())
         state = self.state
-        state.last_response_context = reply[:200]
-        state.emotion_updated_at = now
+        group_id = getattr(turn, "group_id", None)
+        scope = ContinuityScope.resolve(
+            getattr(turn, "session_id", None),
+            turn.user_id,
+            group_id=group_id,
+            is_group=group_id is not None,
+        )
+        if scope is None:
+            return  # invalid requests neither hydrate nor create user-derived state
+        # Never promote a new conversation reply into the legacy global strings.
+        # Retain old values untouched for diagnostics; only scoped entries are live.
+        visibility = (
+            ContinuityVisibility.GROUP_CONVERSATION
+            if group_id is not None
+            else ContinuityVisibility.PRIVATE_CONVERSATION
+        )
+        await self.record_context(
+            "last_response_context",
+            reply[:200],
+            scope=scope,
+            visibility=visibility,
+            source="post_reply_observation",
+            provenance={
+                "turn_id": str(getattr(turn, "turn_id", "") or ""),
+                "message_ids": ",".join(
+                    str(getattr(message, "message_id", "") or "") for message in turn.messages
+                ),
+            },
+        )
 
         # Interaction profile learning (v1.2 §114): statistics + decay, never labels.
-        profile = await self._profile(turn.user_id)
+        profile = await self._profile(scope.profile_key)
         profile.observe("burst_length", min(1.0, len(turn.messages) / 4.0), now=now)
         profile.observe("message_length", min(1.0, len(turn.text) / 60.0), now=now)
         if turn.classification.value in ("follow_up", "continuation"):
@@ -178,8 +360,21 @@ class ContinuityManager:
         if decision.engagement >= 0.55 and len(turn.text) >= 8:
             topic = turn.text.strip().split("\n")[0][:30]
             if not _TRIVIAL.match(topic):
-                state.current_interest = topic
-                state.interest_updated_at = now
+                await self.record_context(
+                    "current_interest",
+                    topic,
+                    scope=scope,
+                    visibility=visibility,
+                    source="conversation_topic",
+                    # R-24：这格是原话首行的字面前缀，必须记下它来自哪条消息
+                    provenance={
+                        "turn_id": str(getattr(turn, "turn_id", "") or ""),
+                        "message_ids": ",".join(
+                            str(getattr(message, "message_id", "") or "")
+                            for message in turn.messages
+                        ),
+                    },
+                )
         state.updated_at = now
         await self.store.save_state(state)
 
@@ -196,11 +391,16 @@ class ContinuityManager:
     ) -> OpenLoop | None:
         existing = await self.store.open_loops()
         for loop in existing:
-            if loop.summary[:24] == summary[:24] and loop.status == OpenLoopStatus.open:
+            if (
+                loop.scope_key == scope_key
+                and loop.summary[:24] == summary[:24]
+                and loop.status == OpenLoopStatus.open
+            ):
                 loop.confidence = min(1.0, loop.confidence + 0.05)
                 await self.store.save_open_loop(loop)
                 return loop
-        if len(existing) >= self.store._config.max_open_loops:
+        proven_count = sum(loop.scope_key.startswith("continuity:v1:") for loop in existing)
+        if proven_count >= self.store._config.max_open_loops:
             return None
         loop = OpenLoop(
             type=loop_type,
@@ -214,20 +414,28 @@ class ContinuityManager:
         self._log.info("[Continuity] open loop created: %s (%s)", summary[:40], source)
         return loop
 
-    async def advance_open_loop(self, loop_id: str, progress_delta: float) -> None:
+    async def advance_open_loop(
+        self, loop_id: str, progress_delta: float, *, scope: ContinuityScope | None = None
+    ) -> None:
+        if not isinstance(scope, ContinuityScope) or not scope.is_valid():
+            return
         for loop in await self.store.open_loops(include_closed=True):
-            if loop.id == loop_id and loop.status == OpenLoopStatus.open:
+            if (
+                loop.id == loop_id
+                and loop.status == OpenLoopStatus.open
+                and loop.scope_key == scope.storage_key
+            ):
                 loop.progress = max(0.0, min(1.0, loop.progress + progress_delta))
                 if loop.progress >= 1.0:
                     loop.status = OpenLoopStatus.completed
                 await self.store.save_open_loop(loop)
                 return
 
-    async def open_loop_context(self, user_id: str = "") -> list[OpenLoop]:
+    async def open_loop_context(self, scope: ContinuityScope | None = None) -> list[OpenLoop]:
+        if not isinstance(scope, ContinuityScope) or not scope.is_valid():
+            return []
         loops = await self.store.open_loops()
-        if not user_id:
-            return [loop for loop in loops if not loop.scope_key]
-        return [loop for loop in loops if not loop.scope_key or loop.scope_key == f"user:{user_id}"]
+        return [loop for loop in loops if loop.scope_key == scope.storage_key]
 
     # ------------------------------------------------------ shared experiences
 
@@ -259,10 +467,12 @@ class ContinuityManager:
         await self.store.save_shared_experience(exp)
 
     async def recall_shared(
-        self, user_id: str, text: str, *, limit: int = 2
+        self, scope: ContinuityScope | None, text: str, *, limit: int = 2
     ) -> list[SharedExperience]:
         """Relevance-gated recall (v1.2 §37): only topic/entity related entries."""
-        experiences = await self.store.shared_experiences(user_id, limit=50)
+        if not isinstance(scope, ContinuityScope) or not scope.is_valid():
+            return []
+        experiences = await self.store.shared_experiences(scope.storage_key, limit=50)
         threshold = self.store._config.shared_experience_min_confidence
         scored: list[tuple[float, SharedExperience]] = []
         words = set(_keywords(text))
@@ -278,8 +488,10 @@ class ContinuityManager:
 
     # ------------------------------------------------------------------ profile
 
-    async def profile(self, user_id: str) -> InteractionProfile:
-        return await self._profile(user_id)
+    async def profile(self, scope: ContinuityScope | None) -> InteractionProfile:
+        if not isinstance(scope, ContinuityScope) or not scope.is_valid():
+            return InteractionProfile(user_id="")
+        return (await self._profile(scope.profile_key)).model_copy(deep=True)
 
     async def _profile(self, user_id: str) -> InteractionProfile:
         if user_id not in self._profiles:

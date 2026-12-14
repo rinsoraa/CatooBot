@@ -19,6 +19,22 @@ permissions:
   contents: read
 
 jobs:
+  desktop-webui:
+    name: desktop UI · typecheck and build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: webui_app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: webui_app/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm run build
   # ---------------------------------------------------------------------------
   # Java 21 contract suite (unchanged): no live server required.
   # ---------------------------------------------------------------------------
@@ -341,7 +357,8 @@ jobs:
   # ---------------------------------------------------------------------------
   browser-e2e:
     name: browser e2e · Chromium · WebUI
-    runs-on: ubuntu-latest
+    # Match the Ubuntu version supported by the locked Playwright release.
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@v4

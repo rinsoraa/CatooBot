@@ -93,15 +93,33 @@ class TestSandboxMemoryEntersChatContext:
         await write_memory(
             db, sandbox.character_id, "图书馆屋顶完工了，小城又多了一座建筑", importance=0.9
         )
-        provider = MockAIProvider(behaviors={"A": ["屋顶早就搞定啦"]})
+        provider = MockAIProvider(behaviors={"A": ["屋顶早就搞定啦", "公开后可以聊"]})
         bot = await make_chat_bot(tmp_path, provider, sandbox=sandbox)
+        bot.character.extractor = None  # no excluded accuracy task consumes the reply fixture
         try:
             await bot.event_bus.emit(private_event("你上次那个屋顶怎么样了？", user_id=777))
             await bot.conversation.wait_idle()
 
             system = provider.calls[0]["messages"][0].content
-            assert "图书馆屋顶" in system, "sandbox memory did not reach the prompt"
-            assert "【相关生活记忆】" in system
+            assert "图书馆屋顶" not in system  # B3: unlabelled global life log is not a grant
+            assert "【相关生活记忆】" not in system
+            # Explicit public facts still enter the same B1 authorized view, not a new store.
+            from app.continuity.scope import ContinuityVisibility
+
+            # A recent event does not compete with the current-interest slot,
+            # which the previous turn may update via its post-reply observer.
+            assert await bot.continuity.record_context(
+                "recent_event",
+                "图书馆屋顶完工了",
+                scope=None,  # B1 explicitly forbids attaching a private scope to PUBLIC
+                visibility=ContinuityVisibility.PUBLIC_CHARACTER_STATE,
+                source="synthetic_verified_sandbox_action",
+            )
+            await bot.event_bus.emit(private_event("公开状态怎样了？", user_id=777))
+            await bot.conversation.wait_idle()
+            assert len(provider.calls) == 2
+            assert provider.calls[-1]["last_user"] == "公开状态怎样了？"
+            assert "图书馆屋顶" in provider.calls[-1]["messages"][0].content
         finally:
             await bot.shutdown()
             await sandbox.shutdown()
@@ -160,13 +178,12 @@ class TestCurrentWorldPrecedence:
                 context_trace=trace,
             )
             system = provider.calls[0]["messages"][0].content
-            # the memory is present as *reference*…
-            assert "【相关生活记忆】" in system
-            assert "冰箱里还有可乐" in system
-            # …and the section explicitly defers to the current world
-            assert "以当前世界状态为准" in system
+            # B3: unknown-audience old recollections are withheld, current facts remain.
+            assert "【相关生活记忆】" not in system
+            assert "冰箱里还有可乐" not in system
+            assert "冰箱：空的" in system
             layers = {row["layer"]: row for row in trace["layers"]}
-            assert layers["sandbox_memory"]["included"] is True
+            assert layers["sandbox_memory"]["included"] is False
             assert layers["sandbox_facts"]["included"] is True  # world facts layer
         finally:
             await bot.shutdown()
@@ -222,12 +239,13 @@ class TestContinuityInjection:
                 "private:777", 777, "在做什么？", turn_origin=TurnOrigin.USER, context_trace=trace
             )
             system = provider.calls[0]["messages"][0].content
-            assert "【近期延续状态】" in system
-            assert "小城" in system  # unfinished project
-            assert "【最近发生的经历】" in system
+            assert "【近期延续状态】" not in system  # no QQ audience provenance
+            assert "小城" in system  # verified current-world project survives, not global history
+            assert "【最近发生的经历】" not in system
             layers = {row["layer"]: row for row in trace["layers"]}
-            assert layers["continuity_snapshot"]["count"] >= 1
-            assert layers["recent_experience"]["count"] >= 1
+            assert layers["continuity_snapshot"]["count"] == 0
+            assert layers["recent_experience"]["count"] == 0
+            assert sandbox.current_action.definition_id == "watch_animation"
         finally:
             await bot.shutdown()
             await sandbox.shutdown()
@@ -240,7 +258,14 @@ class TestContinuityInjection:
         bot = await make_chat_bot(tmp_path, provider, sandbox=sandbox)
         try:
             trace: dict = {}
-            v12_continuity = {"current_interest": "聊剧", "unfinished_thought": "还没说完"}
+            from app.continuity.scope import ContinuityContextView, ContinuityScope
+
+            # Explicit audience replaces the old unlabelled global dict.
+            scope = ContinuityScope.resolve("private:777", 777)
+            assert scope is not None
+            v12_continuity = ContinuityContextView(
+                scope=scope, current_interest="聊剧", unfinished_thought="还没说完"
+            )
             await bot.character.respond(
                 "private:777",
                 777,
@@ -391,7 +416,7 @@ class TestExistingLayersSurvive:
             await bot.memory.remember("user", "777", "用户喜欢猫", category="preference")
             trace: dict = {}
             await bot.character.respond(
-                "user:777",
+                "private:777",
                 777,
                 "还记得我喜欢什么吗",
                 turn_origin=TurnOrigin.USER,
@@ -440,8 +465,9 @@ class TestInitiativeReusesBridge:
             )
             assert text
             system = provider.calls[0]["messages"][0].content
-            assert "【相关生活记忆】" in system
-            assert "屋顶" in system
+            assert "【相关生活记忆】" not in system  # initiative does not bypass audience policy
+            assert "小城图书馆" not in system
+            assert "屋顶" in system  # explicitly supplied topic, not recalled private text
             # no second retrieval implementation exists for initiative
             initiative_source = (
                 Path(__file__).resolve().parent.parent / "app" / "behavior" / "initiative.py"

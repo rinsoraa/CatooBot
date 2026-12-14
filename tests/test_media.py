@@ -24,6 +24,7 @@ from app.media.sticker import (
     StickerSender,
 )
 from app.message.message import Face, Image, Message, Mface, Text
+from tests.media_fixtures import PNG_1X1
 
 
 def make_library(tmp_path):
@@ -260,7 +261,7 @@ class TestIndexer:
             analysis_version="v1",
         )
         # first scan: one file -> analysed
-        (import_dir / "cat.png").write_bytes(b"not-a-real-png")
+        (import_dir / "cat.png").write_bytes(PNG_1X1)
         stats = await indexer.scan()
         assert stats["done"] == 1
         # second scan: unchanged -> skipped as duplicate, not re-analysed
@@ -300,9 +301,12 @@ class TestVisionCollection:
         runtime = self._runtime(tmp_path, fetcher)
         item = self._image(url="https://multimedia.example/cat.png")
         vision = VisionResult(
-            summary="一只戴粉色小熊帽的猫，可爱表情包",
+            summary="一只戴粉色小熊帽的猫",
             ocr_text=["你在干森么呢"],
+            visual_tags=["笑死"],
             confidence=0.9,
+            # D30-C②：收藏由结构化字段决定，不再看描述里的自然语言。
+            sticker_like=True,
         )
         assert runtime.looks_like_sticker(vision)
         candidate = runtime.as_sticker_candidate(item)
@@ -330,7 +334,7 @@ class TestVisionCollection:
         await self._make_db(tmp_path)
         runtime = self._runtime(tmp_path, fetcher)
         item = runtime.as_sticker_candidate(self._image(url="https://x.example/a.png"))
-        vision = VisionResult(summary="可爱表情包", confidence=0.9)
+        vision = VisionResult(summary="可爱表情包", visual_tags=["笑死"], confidence=0.9)
         await runtime.consider_collect(item, vision=vision)
         decision = await runtime.consider_collect(item, vision=vision)
         assert decision.decision == "reject"
@@ -349,7 +353,7 @@ class TestVisionCollection:
         await self._make_db(tmp_path)
         runtime = self._runtime(tmp_path, broken)
         item = runtime.as_sticker_candidate(self._image(url="https://x.example/b.png"))
-        vision = VisionResult(summary="可爱表情包", confidence=0.9)
+        vision = VisionResult(summary="可爱表情包", visual_tags=["笑死"], confidence=0.9)
         decision = await runtime.consider_collect(item, vision=vision)
         assert decision.decision == "save"
         assets = await runtime.library.all()

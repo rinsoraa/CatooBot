@@ -527,8 +527,23 @@ class TestManagerUpgrades:
 
     async def test_supersede_chain_is_browsable(self, tmp_path) -> None:
         manager, database = await make_manager(tmp_path)
-        old = await manager.remember("user", "1", "用户喜欢猫", category="preference")
-        new = await manager.remember("user", "1", "用户现在更喜欢狗", category="preference")
+        old = await manager.remember(
+            "user",
+            "1",
+            "用户住在北方",
+            category="fact",
+            subject_key="user:1",
+            predicate="residence",
+        )
+        # §15 r2：互斥族按时间新者优先（object/polarity 不参与），所以这里必然 supersede。
+        new = await manager.remember(
+            "user",
+            "1",
+            "用户现在住在南方",
+            category="fact",
+            subject_key="user:1",
+            predicate="residence",
+        )
         relations = await manager.repository.relations(new.id)
         assert any(r["relation"] == "supersedes" and r["to_id"] == old.id for r in relations)
         assert await manager.repository.get(old.id) is not None  # history kept

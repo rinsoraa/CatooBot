@@ -15,6 +15,8 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from app.media.models import usage_scene_labels
+
 if TYPE_CHECKING:
     from app.core.bot import Bot
 
@@ -85,6 +87,14 @@ class StickerAdminService:
             "id": asset.id,
             "file": asset.file_path,
             "file_name": asset.file_name or asset.emoji_key or asset.visual_summary,
+            # 界面上叫的名字：模型起的显示名 → 文件名去扩展名（老行也能显示）
+            "display_name": asset.label,
+            # 「点开一张表情」要看到的三样：描述、情绪、适合的场合
+            "description": asset.visual_summary,
+            # 库里存 id（comfort），这里同时给中文，界面不必自己维护标签表
+            "usage_scenes": list(asset.usage_scenes),
+            "usage_labels": usage_scene_labels(asset.usage_scenes),
+            "scene_tags": list(asset.scene_tags),
             "mime_type": asset.mime_type,
             "file_size": int(asset.file_size or 0),
             "emoji_id": asset.emoji_id,
@@ -106,6 +116,28 @@ class StickerAdminService:
             "novelty": round(asset.novelty, 2),
             "quality_score": round(asset.quality_score, 2),
         }
+
+    def sticker_file(self, row: dict[str, Any]) -> Path | None:
+        """Sticker row → 本地文件路径；读不到就是 ``None``（不猜、不下载）。
+
+        与 :meth:`_file_present` 同一套解析口径：先按原样当绝对/相对路径试，
+        再按库目录拼。区别是这里要的是**真能打开的文件**，给预览路由用。
+        """
+        raw = str(row.get("file") or "")
+        if not raw:
+            return None
+        try:
+            path = Path(raw)
+            if path.is_file():
+                return path
+            library = getattr(self.media, "library", None)
+            base = getattr(library, "dir", None)
+            if base is None:
+                return None
+            candidate = Path(base) / raw
+            return candidate if candidate.is_file() else None
+        except OSError:
+            return None
 
     def _file_present(self, asset: Any) -> bool:
         """Best-effort integrity check: does the stored file path resolve?
@@ -145,12 +177,12 @@ class StickerAdminService:
             return False
         return await self.media.library.set_status(sticker_id, status)
 
-    async def reindex(self) -> dict[str, int]:
+    async def reindex(self) -> dict[str, Any]:
         if not self.available:
             return {}
         return await self.media.indexer.scan(full=True)
 
-    async def rescan(self) -> dict[str, int]:
+    async def rescan(self) -> dict[str, Any]:
         if not self.available:
             return {}
         return await self.media.indexer.scan(full=False)

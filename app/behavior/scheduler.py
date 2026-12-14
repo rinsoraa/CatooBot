@@ -13,8 +13,10 @@ persistent world, memory maintenance and agent housekeeping register
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
+import uuid
 from typing import TYPE_CHECKING, Any
 
 from app.behavior.models import BehaviorEvent, ScheduledJob
@@ -42,11 +44,15 @@ class BehaviorScheduler:
         self._task: asyncio.Task[None] | None = None
         self._stopping = asyncio.Event()
         self._jobs: dict[str, ScheduledJob] = {}
+        #: job name -> owner ("system" unless a plugin registered it). Used to
+        #: release a plugin's jobs without guessing from their names (V35-08 D11).
+        self._job_owner: dict[str, str] = {}
         self.ticks = 0
         self.errors = 0
         #: scope -> the rejection reason already reported at INFO; a pass that
         #: keeps being turned down for the same reason is DEBUG noise.
         self._gate_reason_seen: dict[str, str] = {}
+        self._delivery_holds: set[str] = set()  # ambiguous sends require review, never replay
 
     # ------------------------------------------------------------- lifecycle
 
@@ -110,26 +116,53 @@ class BehaviorScheduler:
 
     # ------------------------------------------------------------ job registry
 
-    def register_job(self, job: ScheduledJob) -> None:
+    def register_job(self, job: ScheduledJob, *, owner: str = "system") -> None:
         """Register (or replace) a named background job on this scheduler."""
         self._jobs[job.name] = job
+        self._job_owner[job.name] = owner
         self._log.info(
-            "[Scheduler] Job registered: %s (every %ss, misfire=%s)",
+            "[Scheduler] Job registered: %s (every %ss, misfire=%s, owner=%s)",
             job.name,
             int(job.interval_seconds),
             job.misfire_policy,
+            owner,
         )
 
     def unregister_job(self, name: str) -> None:
         self._jobs.pop(name, None)
+        self._job_owner.pop(name, None)
+
+    def unregister_jobs_owned_by(self, owner: str) -> list[str]:
+        """Drop every job registered by ``owner``; returns the removed names."""
+        removed = [name for name, current in self._job_owner.items() if current == owner]
+        for name in removed:
+            self._jobs.pop(name, None)
+            self._job_owner.pop(name, None)
+        if removed:
+            self._log.info("[Scheduler] released %d job(s) owned by %s", len(removed), owner)
+        return removed
 
     def jobs(self) -> list[ScheduledJob]:
         return list(self._jobs.values())
+
+    def jobs_owned_by(self, owner: str) -> list[str]:
+        """Job names registered by ``owner`` (verification / residual reporting)."""
+        return [
+            name
+            for name, current in self._job_owner.items()
+            if current == owner and name in self._jobs
+        ]
 
     async def _run_jobs(self) -> None:
         now = time.time()
         day_key = self._day_key()
         for job in list(self._jobs.values()):
+            # Snapshot check (V35-08 D15): the loop below awaits, so a job can be
+            # unregistered — or replaced by a *different* object under the same
+            # name — while an earlier job runs. Comparing identity (not the name)
+            # keeps a stale snapshot entry from starting after it was released.
+            if self._jobs.get(job.name) is not job:
+                continue
             if not job.due(now, day_key):
                 continue
             overdue = (now - job.last_run) if job.last_run else 0.0
@@ -369,7 +402,179 @@ class BehaviorScheduler:
             except Exception:  # noqa: BLE001 - one user must not stop the pass
                 self._log.exception("[Initiative] Failed for scope %s", scope_key)
 
+    @staticmethod
+    def delivery_hold_key(scope_key: str) -> str:
+        return "initiative_delivery_hold:v1:" + scope_key
+
+    async def _hold_transaction(self, callback):
+        # Shield the DB-owned task, so cancellation cannot release its transaction lock early.
+        task = asyncio.create_task(self._bot.database.run_in_transaction(callback, immediate=True))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            try:
+                await asyncio.shield(task)
+            finally:
+                raise
+
+    async def _claim_delivery_hold(self, scope_key: str) -> str | None:
+        token = uuid.uuid4().hex
+        key = self.delivery_hold_key(scope_key)
+        value = json.dumps({"version": 1, "token": token, "state": "REVIEW_REQUIRED"})
+
+        def claim(conn):
+            # Absence, corrupt data and old UNKNOWN all block; startup never enrolls.
+            row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+            if row is None:
+                return None
+            try:
+                grant = json.loads(row[0])
+            except (ValueError, TypeError):
+                return None
+            if (
+                not isinstance(grant, dict)
+                or grant.get("state") != "ARMED"
+                or type(grant.get("version")) is not int
+                or grant.get("version") != 1
+                or not isinstance(grant.get("token"), str)
+                or len(grant["token"]) != 32
+                or any(c not in "0123456789abcdef" for c in grant["token"])
+            ):
+                return None
+            conn.execute(
+                "UPDATE settings SET value=?,updated_at=? WHERE key=?",
+                (value, int(time.time()), key),
+            )
+            return token
+
+        try:
+            return await self._hold_transaction(claim)
+        except Exception:  # noqa: BLE001 - absent/unavailable durability never permits a send
+            self._log.exception("[Initiative] durable safety latch unavailable; blocked")
+            return None
+
+    async def authorize_delivery_scope(
+        self,
+        scope_key: str,
+        *,
+        reason: str,
+        producers_quiesced: bool = False,
+    ) -> bool:
+        """Owner-only initial enrollment after reviewing pre-C1 UNKNOWN. No startup caller."""
+        from app.continuity.scope import ContinuityScope
+
+        user_id = scope_key.removeprefix("private:")
+        if (
+            self.running
+            or not producers_quiesced
+            or not reason.strip()
+            or ContinuityScope.resolve(scope_key, user_id, is_group=False) is None
+        ):
+            return False
+        key = self.delivery_hold_key(scope_key)
+        value = json.dumps(
+            {
+                "version": 1,
+                "token": uuid.uuid4().hex,
+                "state": "ARMED",
+                "owner_reason": reason[:400],
+            }
+        )
+
+        def enroll(conn):
+            if conn.execute("SELECT 1 FROM settings WHERE key=?", (key,)).fetchone():
+                return False
+            conn.execute(
+                "INSERT INTO settings(key,value,updated_at) VALUES(?,?,?)",
+                (key, value, int(time.time())),
+            )
+            return True
+
+        try:
+            allowed = await self._hold_transaction(enroll)
+        except Exception:  # noqa: BLE001
+            return False
+        if allowed:
+            self._delivery_holds.discard(scope_key)
+        return bool(allowed)
+
+    async def review_delivery_hold(
+        self,
+        scope_key: str,
+        *,
+        expected_token: str,
+        reason: str,
+        producers_quiesced: bool = False,
+    ) -> bool:
+        """Explicit owner operation, never called by startup. Stop ALL producers first.
+
+        Authorizes only future candidates, never replays a stored outgoing message.
+        Tokens contain no message bodies; corrupt entries require offline owner review.
+        """
+        if self.running or not producers_quiesced or not expected_token or not reason.strip():
+            return False
+        key = self.delivery_hold_key(scope_key)
+
+        def release(conn):
+            row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+            if row is None:
+                return False
+            try:
+                state = json.loads(row[0])
+            except (ValueError, TypeError):
+                return False
+            if (
+                not isinstance(state, dict)
+                or state.get("token") != expected_token
+                or state.get("state") != "REVIEW_REQUIRED"
+            ):
+                return False
+            audit = json.dumps(
+                {
+                    "reviewed_token": expected_token,
+                    "reason": reason[:400],
+                    "future_only": True,
+                    "reviewed_at": int(time.time()),
+                }
+            )
+            conn.execute(
+                "INSERT INTO settings(key,value,updated_at) VALUES(?,?,?) "
+                "ON CONFLICT(key) DO UPDATE SET "
+                "value=excluded.value,updated_at=excluded.updated_at",
+                (key + ":last_review", audit, int(time.time())),
+            )
+            grant = json.dumps(
+                {
+                    "version": 1,
+                    "token": uuid.uuid4().hex,
+                    "state": "ARMED",
+                    "owner_reason": reason[:400],
+                }
+            )
+            conn.execute(
+                "UPDATE settings SET value=?,updated_at=? WHERE key=? AND value=?",
+                (grant, int(time.time()), key, row[0]),
+            )
+            return True
+
+        try:
+            released = await self._hold_transaction(release)
+        except Exception:  # noqa: BLE001 - unknown release cannot authorize local sending
+            return False
+        if released:
+            self._delivery_holds.discard(scope_key)
+        return bool(released)
+
     async def _send_initiative(self, scope_key: str, user_id: str, candidate) -> bool:
+        if scope_key in self._delivery_holds:
+            return False
+        from app.continuity.scope import ContinuityScope
+
+        if ContinuityScope.resolve(scope_key, user_id, is_group=False) is None:
+            return False
+        self._delivery_holds.add(scope_key)
+        if await self._claim_delivery_hold(scope_key) is None:
+            return False
         bot = self._bot
         message = await bot.character.compose_initiative(
             session_id=scope_key,
@@ -389,25 +594,44 @@ class BehaviorScheduler:
             time_context=self._behavior.time_context(),
         )
         target = bot.response_delivery.target_for_user(int(user_id))
-        sent = await bot.response_delivery.deliver(target, plan)
-        if not sent:
-            self._log.info(
-                "[Initiative] Delivery failed (QQ offline?) — dropped, scope=%s", scope_key
-            )
-            return False
+        from app.conversation.models import DeliveryCancelled
 
-        await self._behavior.initiative.record_sent(
-            scope_key, message, reason=candidate.reason, user_id=user_id, topic=candidate.topic
-        )
-        await self._mark_moment_surfaced(candidate)
-        # The character remembers what she said, so the topic can continue.
-        await bot.ai.conversations.append_assistant_message(scope_key, message)
-        self._log.info(
-            "[Initiative] Sent to %s (reason=%s, topic=%.30s)",
-            scope_key,
-            candidate.reason,
-            candidate.topic or "-",
-        )
+        cancelled = None
+        self._delivery_holds.add(scope_key)
+        try:
+            result = await bot.response_delivery.deliver_result(target, plan)
+        except DeliveryCancelled as exc:
+            result, cancelled = exc.result, exc
+        # Keep the latch across cancellation/uncertain post-write outcomes. This
+        # is not a retry queue: owner review is required before process restart.
+        sent = result.confirmed_text
+        history_ok: bool | None = True
+        if sent:
+            try:
+                history_ok = await bot.ai.conversations.append_assistant_message(scope_key, sent)
+            except Exception:  # noqa: BLE001 - a storage failure is not send failure
+                history_ok = False
+                self._log.exception("[Initiative] sent history UNKNOWN; scope held for review")
+        if result.any_confirmed:
+            try:
+                await bot.behavior.initiative.record_sent(
+                    scope_key, sent, reason=candidate.reason, user_id=user_id, topic=candidate.topic
+                )
+                if result.complete and sent:
+                    await self._mark_moment_surfaced(candidate)
+            except Exception:  # noqa: BLE001 - ACKed history is retained independently
+                history_ok = False
+                self._log.exception("[Initiative] confirmed-send bookkeeping UNKNOWN")
+        # Intentionally retain even clean success: no ambiguous delete/commit window.
+        # Explicit quiesced owner review is the ONLY release (conservative per-attempt gate).
+        if history_ok is False:
+            self._log.warning("[Initiative] history/bookkeeping UNKNOWN; durable hold retained")
+        if cancelled is not None:
+            raise cancelled
+        if not result.any_confirmed:
+            self._log.info("[Initiative] no confirmed delivery to %s", scope_key)
+            return False
+        self._log.info("[Initiative] confirmed output to %s (status=%s)", scope_key, result.status)
         return True
 
     async def _mark_moment_surfaced(self, candidate) -> None:

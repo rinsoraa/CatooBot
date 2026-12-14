@@ -80,7 +80,7 @@ def _dumps(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, default=str)
 
 
-Handler = Callable[[web.Request], Awaitable[web.Response]]
+Handler = Callable[[web.Request], Awaitable[web.StreamResponse]]
 
 
 def json_endpoint(handler: Handler) -> Handler:
@@ -91,7 +91,7 @@ def json_endpoint(handler: Handler) -> Handler:
     traceback and answered as an opaque 500 — details never travel.
     """
 
-    async def wrapper(request: web.Request) -> web.Response:
+    async def wrapper(request: web.Request) -> web.StreamResponse:
         request[REQUEST_ID_KEY] = secrets.token_hex(6)
         try:
             return await handler(request)
@@ -117,7 +117,7 @@ def json_endpoint(handler: Handler) -> Handler:
                 )
             log.exception("[API] %s %s failed", request.method, request.path)
             return fail(
-                ApiError(500, "internal.error", f"服务器内部错误：{redact_message(str(exc))}"),
+                ApiError(500, "internal.error", "服务器内部错误，请稍后重试"),
                 request=request,
             )
 

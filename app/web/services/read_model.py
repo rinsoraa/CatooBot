@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING, Any
 from app.config.settings import PROJECT_ROOT, project_path
 from app.web.services.ai_admin import derive_ai_status
 from app.web.services.runtime_snapshot import (
+    core_friend_block,
     database_size_bytes,
     onebot_block,
     process_block,
@@ -305,7 +306,7 @@ class RuntimeReadService:
         watchdog = getattr(self._bot, "watchdog", None)
         stats = watchdog.stats() if watchdog is not None else {}
         hub_stats = self._hub.stats() if self._hub is not None else {}
-        return {
+        payload = {
             "scheduler": block,
             "watchdog": {
                 "last_lag_ms": stats.get("last_lag_ms"),
@@ -322,6 +323,13 @@ class RuntimeReadService:
             "process": self._process_block(),
             "onebot": self._onebot_block(),
         }
+        # ``verified`` 的 API 侧消费点：只在「没经过档案校验」时多这一块。
+        # 不带这个键 = 已校验或没有绑定，普通形态的键集不变。
+        # 页面呈现还没接（第 2 阶段做）：现前端产物里没有消费这个键的代码。
+        binding = core_friend_block(self._bot)
+        if binding["state"] == "unverified_no_archive":
+            payload["core_friend"] = binding
+        return payload
 
     def _process_block(self) -> dict[str, Any]:
         """进程事实：版本/Python/启动时间（拆出的纯投影，见 runtime_snapshot）。"""

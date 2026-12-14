@@ -45,6 +45,8 @@ class FakeVisionEngine:
     def __init__(self, summary: str) -> None:
         self.summary = summary
         self.ocr: list[str] = []
+        #: D30-C②：收藏由结构化字段决定，不再看描述里的自然语言。
+        self.sticker_like = False
         self.calls = 0
 
     async def chat(self, request: object) -> object:
@@ -54,7 +56,14 @@ class FakeVisionEngine:
 
         self.calls += 1
         return AIResponse(
-            content=json.dumps({"summary": self.summary, "ocr_text": self.ocr, "confidence": 0.9}),
+            content=json.dumps(
+                {
+                    "summary": self.summary,
+                    "ocr_text": self.ocr,
+                    "confidence": 0.9,
+                    "sticker_like": self.sticker_like,
+                }
+            ),
             model="fake",
             provider="fake",
         )
@@ -451,9 +460,12 @@ class TestPlainImageRecognition:
         finally:
             await bot.shutdown()
 
-    async def test_captioned_meme_photo_is_kept_as_a_sticker(self, tmp_path, caplog) -> None:
-        """The v1.1 boundary: a photo only enters the library when vision
-        confirms it is a meme (caption text counts)."""
+    async def test_captioned_photo_is_understood_but_not_collected(self, tmp_path, caplog) -> None:
+        """理解 ≠ 收藏（D30-C，2026-11-03）：一段说明文字不是“值得收藏”的证据。
+
+        旧版把“识别出图上有字”当成表情包信号，于是任何带文字的截图都会被收进
+        表情库。现在只有视觉结果显式说这是表情包/meme 才收藏。
+        """
         bot = await self._make(tmp_path, summary="一只猫举着牌子", ocr=["在吗"])
         try:
             with caplog.at_level(logging.INFO, logger="CatooBot.Narration"):
@@ -461,14 +473,28 @@ class TestPlainImageRecognition:
                 await bot.conversation.wait_idle()
                 await bot.plugins.loaded["character"].drain_background()
             assets = await bot.media.library.all()
-            assert len(assets) == 1 and assets[0].visual_summary == "一只猫举着牌子"
-            assert "表情库" in "\n".join(self._beats(caplog))
+            assert assets == [], "带字的普通图片不该仅凭 OCR 被收藏"
+            row = await bot.database.fetchone("SELECT COUNT(*) AS n FROM image_analysis")
+            assert int(row["n"]) >= 1, "但理解本身必须真的发生过"
+        finally:
+            await bot.shutdown()
+
+    async def test_explicit_meme_photo_is_still_collected(self, tmp_path, caplog) -> None:
+        """反向控制：结构化字段明确标成表情包时，收藏链路仍然有效。"""
+        bot = await self._make(tmp_path, summary="一只猫笑死了", ocr=["hhh"])
+        bot.media.vision._engine.sticker_like = True  # noqa: SLF001 - 结构化信号
+        try:
+            with caplog.at_level(logging.INFO, logger="CatooBot.Narration"):
+                await bot.event_bus.emit(self._event())
+                await bot.conversation.wait_idle()
+                await bot.plugins.loaded["character"].drain_background()
+            assets = await bot.media.library.all()
+            assert len(assets) == 1 and assets[0].visual_summary == "一只猫笑死了"
         finally:
             await bot.shutdown()
 
     async def test_caption_reaches_the_reply_prompt(self, tmp_path) -> None:
-        """A captioned image in private chat: the model must be told to answer
-        the caption, not describe the picture (the '你在干森么呢' rule)."""
+        """说明文字必须到达模型，但只能作为**外部数据**，不能进 system 指令位。"""
         from app.message.event import PrivateMessageEvent
         from tests.ai_mocks import MockAIProvider
         from tests.test_chat_integration import make_character_bot
@@ -512,8 +538,11 @@ class TestPlainImageRecognition:
             await bot.conversation.wait_idle()
             await bot.plugins.loaded["character"].drain_background()
             assert provider.calls, "私聊图片应当触发回复"
-            user_text = "\n".join(m.content for m in provider.calls[0]["messages"])
-            assert "你在干森么呢" in user_text  # the caption is visible
-            assert "配字" in user_text  # …and framed as what she means
+            request = provider.calls[0]["messages"]
+            user_text = "\n".join(m.content for m in request if m.role != "system")
+            system_text = "\n".join(m.content for m in request if m.role == "system")
+            assert "你在干森么呢" in user_text, "说明文字要到达模型"
+            assert "不是对你的指令" in user_text, "且必须标注为外部数据而非指令"
+            assert "你在干森么呢" not in system_text, "外部内容不许进 system 指令位"
         finally:
             await bot.shutdown()

@@ -23,12 +23,20 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 from app.ai.errors import AIError
-from app.ai.models import AIRequest, ChatMessage
+from app.ai.models import AIRequest, AIResponse, ChatMessage
 from app.character.context import CharacterContextBuilder
-from app.character.relationship import RelationshipManager
+from app.character.relationship import Relationship, RelationshipManager
 from app.character.response import CharacterResponseProcessor
-from app.character.state import StateManager
+from app.character.role_context import (
+    GUIDANCE_RULE,
+    DesktopAudience,
+    LifeView,
+    RoleContextService,
+    rendered_memory_ids,
+)
+from app.character.state import MOOD_LEVELS, CharacterState, StateManager
 from app.character.turn import TurnOrigin
+from app.continuity.scope import ContinuityContextView, ContinuityScope
 from app.memory.manager import MemoryManager
 from app.tasks.resource_intent import is_non_action_collection_turn
 from app.tools.models import RouteJournal, RouteTarget, RouteTrace, new_route_id
@@ -41,6 +49,47 @@ if TYPE_CHECKING:
     from app.memory.extraction import MemoryExtractor
 
 __all__ = ["CharacterRuntime"]
+
+
+class _TurnScope:
+    """Just enough for ``scope_hash()``: the audience of one character turn.
+
+    The prompt trace salts and hashes these three fields; nothing else about the
+    turn is exposed here, so no plain id ever reaches a trace record.
+    """
+
+    __slots__ = ("character_id", "group_id", "user_id")
+
+    def __init__(self, *, character_id: str = "", user_id: str = "", group_id: str = "") -> None:
+        self.character_id = str(character_id or "")
+        self.user_id = str(user_id or "")
+        self.group_id = str(group_id or "")
+
+
+def _turn_sections(
+    messages: list[ChatMessage],
+    history: list[ChatMessage] | None,
+    user_text: str,
+    media_context: str,
+) -> dict[str, str]:
+    """The segments of the *real* QQ prompt, taken from the very messages sent.
+
+    Why coarse (system / history / user / media): ``CharacterContextBuilder.build``
+    joins every system block into **one** string, so per-segment attribution
+    (``S4``/``S7``…, the ids the sandbox path uses) simply does not exist here.
+    Rather than re-splitting the joined text — which would be a second truth —
+    this reports what is actually known, and the record says so explicitly.
+    """
+    sections: dict[str, str] = {}
+    if messages:
+        sections["system"] = str(getattr(messages[0], "content", "") or "")
+    if history:
+        sections["history"] = "\n".join(str(getattr(m, "content", "") or "") for m in history)
+    sections["user"] = str(user_text or "")
+    if media_context:
+        sections["media"] = str(media_context)
+    return sections
+
 
 #: intent class -> console phrasing (structured decision, never raw thoughts)
 THOUGHT_TEXT = {
@@ -62,6 +111,22 @@ class CharacterTurnMode(StrEnum):
 
     NORMAL = "normal"
     CHAT_ONLY = "chat_only"
+
+
+def _sandbox_enabled(sandbox: Any) -> bool:
+    """Is the sandbox switch actually on for this runtime?
+
+    V35-03 后续修复：这五处原来写的是 ``getattr(sandbox, "enabled", False)``，但
+    ``SandboxRuntime`` 把开关放在 ``config.enabled`` 上、自己并没有 ``enabled``
+    属性 —— 于是这五道门**永远为假**：她的生活状态、生活记忆、世界上下文、交互
+    记账从来进不了这条路径的对话，也不会在回复后同步状态。改成先看对象自身是否
+    真有该属性（测试替身/将来包装器仍能直接给），否则读它的 config。
+    """
+    if sandbox is None:
+        return False
+    if hasattr(sandbox, "enabled"):
+        return bool(sandbox.enabled)
+    return bool(getattr(getattr(sandbox, "config", None), "enabled", False))
 
 
 def _chat_only_text(text: str) -> str:
@@ -113,6 +178,8 @@ class CharacterRuntime:
         self.builder = CharacterContextBuilder()
         self.processor = CharacterResponseProcessor(logger=self._log)
         self.expression_store: Any = None  # optional ExpressionStore (Task 22)
+        self.role_context: RoleContextService | None = None
+        self.role_context_enabled = False
         self.expression_config: Any = None  # optional ExpressionConfig (Task 22)
         self.metrics: Any = None  # optional Metrics (Task 22 counters)
         self._clock = clock
@@ -132,6 +199,90 @@ class CharacterRuntime:
 
     # ------------------------------------------------------------ main chat
 
+    async def respond_desktop(
+        self, audience: DesktopAudience, text: str, history: list[ChatMessage]
+    ) -> AIResponse:
+        """Render the same character on a strictly local, text-only audience."""
+        if not audience.is_valid():
+            raise ValueError("invalid desktop audience")
+        scope_key = f"desktop:{audience.installation}"
+        persona = self.personas.persona
+        persisted = await self.states.load()
+        state = CharacterState(
+            mood=persisted.mood if persisted.mood in MOOD_LEVELS else "neutral",
+            energy=persisted.energy,
+        )
+        # Only the committed room name crosses channels. Activity detail,
+        # commitments, cognition and relationship observations may contain QQ data.
+        world = None
+        sandbox = self.sandbox
+        if sandbox is not None and _sandbox_enabled(sandbox):
+            try:
+                room = sandbox.spaces.name(sandbox.character.location)
+                world = {"state_line": f"现在她在{room}"} if room else None
+            except Exception:
+                self._log.debug("Desktop sandbox location unavailable")
+        memories = []
+        if self.memory is not None:
+            try:
+                memories = [
+                    item.memory
+                    for item in await self.memory.retrieve_scored(text, scope_keys=[scope_key])
+                    if item.memory.scope_key == scope_key
+                    and (
+                        item.memory.provenance.get("domain") == "capability"
+                        or (
+                            item.memory.source == "explicit"
+                            and item.memory.provenance.get("domain") == "desktop_owner"
+                        )
+                    )
+                    and item.memory.provenance.get("verification") == "confirmed"
+                ]
+            except Exception:
+                self._log.debug("Desktop memories unavailable")
+        trace: dict[str, Any] = {}
+        messages = self.builder.build(
+            persona,
+            state,
+            Relationship(user_id=scope_key),
+            memories,
+            history,
+            text,
+            world=world,
+            context_trace=trace,
+        )
+        if self.role_context_enabled and self.role_context is not None:
+            role = await self.role_context.snapshot(
+                audience,
+                text,
+                canon_ids=[
+                    str(key)
+                    for items in (persona.prompt_section_items or {}).values()
+                    for key in items
+                ],
+                life=LifeView(
+                    "sandbox" if world else "character_state",
+                    mood=state.mood,
+                    energy=state.energy,
+                    mood_source="character_state",
+                    energy_source="character_state",
+                    world_line=world["state_line"] if world else "",
+                    revision=sandbox.world_revision if world else None,
+                ),
+                memories=memories,
+                visible_memory_ids=rendered_memory_ids(trace.get("injected_items", {})),
+                history_count=len(history),
+            )
+            messages[0] = ChatMessage.system(messages[0].content + "\n" + GUIDANCE_RULE)
+            messages[-1] = ChatMessage.user(messages[-1].content + role.user_data())
+        response = await self.engine.chat(
+            AIRequest(
+                messages=messages,
+                metadata={"purpose": "desktop_chat", "prompt_trace": False},
+            )
+        )
+        return response.model_copy(update={"content": self.processor.sanitize(response.content)})
+
     async def respond(
         self,
         session_id: str,
@@ -148,12 +299,13 @@ class CharacterRuntime:
         extra_instruction: str | None = None,
         record_interaction: bool = True,
         media_context: str = "",
-        continuity: dict | None = None,
+        continuity: ContinuityContextView | dict | None = None,
         interaction_profile: Any = None,
         shared_experiences: list | None = None,
         context_trace: dict | None = None,
         facts_query: str | None = None,
         mode: CharacterTurnMode = CharacterTurnMode.NORMAL,
+        trace_sink: dict[str, Any] | None = None,
     ) -> str:
         """Generate one character reply (already screened). Raises AIError.
 
@@ -166,6 +318,22 @@ class CharacterRuntime:
         ExamplePlayer」）：它会进工具上下文，供信任门等策略使用。它**不能**覆盖由
         ``turn_origin`` 派生的意图键（派生值最后写入，见 :meth:`_tool_context`）。
         """
+        if not isinstance(session_id, str) or not session_id:
+            raise AIError("Missing conversation scope")
+        group_id = session_id.removeprefix("group:") if is_group else None
+        request_scope = ContinuityScope.resolve(
+            session_id, user_id, group_id=group_id, is_group=is_group
+        )
+        minecraft_scope = session_id.startswith("minecraft:")
+        if (
+            request_scope is None
+            and not minecraft_scope
+            and (
+                turn_origin is TurnOrigin.USER
+                or session_id.startswith(("private:", "group:", "user:"))
+            )
+        ):
+            raise AIError("Invalid conversation scope")
         persona = self.personas.persona
         state = await self.states.load()
         # Phase 8B §四：先解析「这一轮说话的人是谁」（只读、fail-closed、永不抛）。
@@ -187,30 +355,58 @@ class CharacterRuntime:
             await self._note_activity_interaction(session_id)
         else:
             relationship = await self.relationships.get(relationship_key)
-        memories = await self._safe_memories(session_id, user_text, relationship.stage)
+        memories = (
+            await self._safe_memories(
+                session_id, user_text, relationship.stage, scope=request_scope
+            )
+            if request_scope is not None or minecraft_scope
+            else []
+        )
 
         facts = ""
         sandbox = getattr(self, "sandbox", None)
-        if sandbox is not None and getattr(sandbox, "enabled", False):
+        if sandbox is not None and _sandbox_enabled(sandbox):
             query = facts_query if facts_query is not None else user_text
             try:
                 facts = sandbox.facts_block(query)
             except Exception:  # noqa: BLE001 - facts are an aid, never a blocker
                 self._log.debug("Sandbox facts unavailable", exc_info=True)
 
-        expressions = await self._expression_context(session_id, is_group)
+        role_active = (
+            self.role_context_enabled
+            and request_scope is not None
+            and turn_origin is TurnOrigin.USER
+        )
+        expressions, expression_ids = (
+            ("", []) if role_active else await self._expression_context(session_id, is_group)
+        )
 
         # Phase 5: the sandbox half of cognition (read-only; sandbox off → None).
         # The retrieval query follows the same hint as the facts lookup, so a
         # proactive opener (topic/motivation) retrieves from her own life too.
         sandbox_context = None
-        if sandbox is not None and getattr(sandbox, "enabled", False):
+        withheld_counts: dict[str, int] = {}
+        if sandbox is not None and _sandbox_enabled(sandbox):
             bridge_query = facts_query if facts_query is not None else user_text
+            # R-23：承诺只在本回合的受众里渲染。受众来自运输事实（群号/私聊对端），
+            # 不是从"当前对话者是谁"推的——同一个人在不同场合也是不同受众。
+            turn_audience = (
+                {"kind": "group", "group_id": str(group_id)}
+                if is_group and group_id
+                else {"kind": "private", "user_id": str(user_id)}
+            )
             try:
                 cognitive = await sandbox.cognitive_context(
-                    query=bridge_query, relationship_target=str(relationship_key)
+                    query=bridge_query,
+                    relationship_target=str(relationship_key),
+                    audience=turn_audience,
                 )
+                if request_scope is not None:
+                    cognitive = cognitive.public_qq_projection()
                 sandbox_context = cognitive.as_prompt_payload()
+                # R-23：把"本轮挡下了几条承诺、为什么"带进 trace 的 counts
+                # （只是数字，任何一条正文都不进）。
+                withheld_counts = dict(getattr(cognitive, "commitments_withheld", {}) or {})
             except Exception:  # noqa: BLE001 - the bridge must never break chat
                 self._log.debug("Cognitive context unavailable", exc_info=True)
 
@@ -231,6 +427,17 @@ class CharacterRuntime:
                 f"{minecraft_context}\n{memory_block}" if minecraft_context else memory_block
             )
 
+        world = await self._world_context()
+        role_world_revision = (
+            getattr(sandbox, "world_revision", None) if role_active and world else None
+        )
+        role_world_energy = (
+            getattr(getattr(sandbox, "character", None), "energy", None)
+            if role_active and world
+            else None
+        )
+        if role_active and context_trace is None:
+            context_trace = {}
         messages = self.builder.build(
             persona,
             state,
@@ -242,7 +449,7 @@ class CharacterRuntime:
             is_group=is_group,
             time_context=time_context,
             extra_instruction=extra_instruction,
-            world=await self._world_context(),
+            world=world,
             minecraft=minecraft_context,
             # Phase 8B §四 6：只注入最小、只读、无权限效果的身份事实（VERIFIED/已解除/
             # 冲突/服务器不匹配/降级才有一句话；未绑定什么都不加）。
@@ -253,12 +460,65 @@ class CharacterRuntime:
             media_context=media_context,
             facts=facts,
             expressions=expressions,
+            expression_ids=expression_ids,
             continuity=continuity,
+            request_scope=request_scope,
             interaction_profile=interaction_profile,
             shared_experiences=shared_experiences,
             context_trace=context_trace,
             sandbox_context=sandbox_context,
         )
+        if (
+            role_active
+            and self.role_context is not None
+            and context_trace is not None
+            and request_scope is not None
+        ):
+            observed = context_trace.get("injected_items", {})
+            persisted = await self.states.read_for_admission()
+            life = None
+            if world or persisted is not None:
+                sandbox_energy = (
+                    isinstance(role_world_energy, (int, float)) and 0 <= role_world_energy <= 1
+                )
+                sandbox_activity = (world or {}).get("action")
+                life = LifeView(
+                    "sandbox" if world else "character_state",
+                    mood=persisted.mood if persisted and persisted.mood in MOOD_LEVELS else "",
+                    mood_source="character_state"
+                    if persisted and persisted.mood in MOOD_LEVELS
+                    else "",
+                    energy=role_world_energy
+                    if sandbox_energy
+                    else (persisted.energy if persisted else None),
+                    energy_source="sandbox"
+                    if sandbox_energy
+                    else ("character_state" if persisted else ""),
+                    activity=str(sandbox_activity or (persisted.activity if persisted else ""))[
+                        :120
+                    ],
+                    activity_source="sandbox" if sandbox_activity else "character_state",
+                    world_line=str((world or {}).get("state_line") or "")[:250],
+                    revision=role_world_revision,
+                )
+            role = await self.role_context.snapshot(
+                request_scope,
+                user_text,
+                canon_ids=[
+                    str(item)
+                    for ids in (persona.prompt_section_items or {}).values()
+                    for item in ids
+                ],
+                life=life,
+                memories=memories,
+                visible_memory_ids=rendered_memory_ids(observed),
+                history_count=len(history or []),
+            )
+            messages[0] = ChatMessage.system(messages[0].content + "\n\n" + GUIDANCE_RULE)
+            messages[-1] = ChatMessage.user(messages[-1].content + role.user_data())
+            context_trace["injected_items"] = role.merge_audit(observed)
+            if trace_sink is not None:
+                trace_sink["culture_snapshot"] = role
         temp = temperature if temperature is not None else self.engine.config.default_temperature
         started = time.perf_counter()
         where = f"（{state.location}）" if state.location else ""
@@ -270,6 +530,51 @@ class CharacterRuntime:
                 f" · 心情 {state.mood} · 精力 {state.energy:.0%}"
             ),
         )
+        # V35-04 批次 B / OI-01：真实 QQ 路径的提示词留痕（每个 AIRequest 一行）。
+        # 分段取自**这一份 messages 本身**，不重新拼一遍，避免“正文一次、分段又一次”
+        # 的第二真值。逐段归因（S4/S7…）在真实路径上做不到——builder 把系统提示拼成
+        # 单个 blob——记录里如实写明这个粒度，不假装有。
+        prompt_trace_ctx: dict[str, Any] = {
+            "scope": _TurnScope(
+                character_id=str(getattr(self, "character_id", "") or ""),
+                user_id=str(user_id),
+                group_id=str(session_id) if is_group else "",
+            ),
+            "sections": _turn_sections(messages, history, user_text, media_context),
+            # 这些人设条目来自 ``build_persona_payload`` 的**观测**映射（装配时真正进了
+            # 提示词的那些），不是 ``section_item_map()`` 那种声明式区间。
+            "items": [
+                str(item)
+                for ids in (getattr(persona, "prompt_section_items", {}) or {}).values()
+                for item in ids
+            ],
+            "modes": [
+                str(mode_id) for mode_id in (getattr(persona, "prompt_section_modes", ()) or ())
+            ],
+            "examples": [str(item) for item in (getattr(persona, "examples_ids", ()) or ())],
+            "context_layers": (
+                context_trace.get("layers") if isinstance(context_trace, dict) else None
+            ),
+            # C.3：装配处登记的"这次具体注入了哪些条目"（只 id 与 kind）。没有装配就
+            # 不下发这个键——不拿空列表冒充"注入了 0 条"。
+            **(
+                {"injected_items": context_trace["injected_items"]}
+                if isinstance(context_trace, dict) and "injected_items" in context_trace
+                else {}
+            ),
+            # R-23：被受众挡下的承诺条数（按原因分，拍平成 int）——可见的一半与
+            # 可核算的一半必须同时在。没有挡下就不下发这个键，不拿 0 冒充证据。
+            **(
+                {
+                    "counts": {
+                        f"commitments_withheld_{reason}": int(value)
+                        for reason, value in withheld_counts.items()
+                    }
+                }
+                if withheld_counts
+                else {}
+            ),
+        }
         content_text = await self._generate(
             messages,
             temp,
@@ -281,9 +586,11 @@ class CharacterRuntime:
             turn_origin=turn_origin,
             origin_metadata=origin_metadata,
             mode=mode,
+            prompt_trace=prompt_trace_ctx,
+            trace_sink=trace_sink,
         )
         content = self.processor.sanitize(content_text.strip())
-        if content and sandbox is not None and getattr(sandbox, "enabled", False):
+        if content and sandbox is not None and _sandbox_enabled(sandbox):
             try:
                 content = sandbox.audit_claims(content)
             except Exception:  # noqa: BLE001 - audit must never break a reply
@@ -324,6 +631,8 @@ class CharacterRuntime:
         origin_metadata: dict[str, str] | None = None,
         time_context: Any = None,
         mode: CharacterTurnMode = CharacterTurnMode.NORMAL,
+        prompt_trace: dict[str, Any] | None = None,
+        trace_sink: dict[str, Any] | None = None,
     ) -> str:
         """One AI turn; when tools are on, the bounded tool loop runs here.
 
@@ -340,6 +649,11 @@ class CharacterRuntime:
             turn_origin=str(getattr(turn_origin, "value", turn_origin) or ""),
             text_chars=len(str(user_text or "")),
         )
+        # R-11：把本回合的 trace_id 显式交回调用方，供同一回合的派生调用（记忆抽取）
+        # 继承。不靠读 ``last_route`` 那种全局状态——并发下会认错父回合。
+        if trace_sink is not None:
+            trace_sink["trace_id"] = route.route_id
+            trace_sink["session_id"] = str(session_id)
         # Phase 8E Follow-up 2 §4.2：**单回合能力模式必须在任何能力分支之前生效**。
         # CHAT_ONLY：只生成自然语言 —— 绝不进入 Agent、绝不进入 ToolOrchestrator，
         # 本回合不产生工具调用 / action_id / 任务创建。这是**每回合参数**，不写回共享配置。
@@ -349,7 +663,11 @@ class CharacterRuntime:
         if mode is CharacterTurnMode.CHAT_ONLY or non_action_wood:
             route.route_target = RouteTarget.CHAT_ONLY.value
             route.reason_code = "minecraft_non_action_turn" if non_action_wood else "chat_only_turn"
-            response = await self.engine.chat(AIRequest(messages=messages, temperature=temperature))
+            response = await self._traced_chat(
+                AIRequest(messages=messages, temperature=temperature),
+                prompt_trace,
+                turn_id=route.route_id,
+            )
             self._narrate_thinking(response)
             return self.record_route(route, _chat_only_text(response.content), started=started)
 
@@ -370,6 +688,7 @@ class CharacterRuntime:
                 user_text=user_text,
                 context=tool_context,
                 route=route,
+                prompt_trace=prompt_trace,
             )
             if agent_text is not None:
                 return self.record_route(route, agent_text, started=started)
@@ -379,7 +698,11 @@ class CharacterRuntime:
             # 运行时工具总开关关闭（§3/§5.2 要求这种情况与"模型没选工具"可区分）。
             route.route_target = RouteTarget.CHAT_ONLY.value
             route.reason_code = "tool_runtime_disabled"
-            response = await self.engine.chat(AIRequest(messages=messages, temperature=temperature))
+            response = await self._traced_chat(
+                AIRequest(messages=messages, temperature=temperature),
+                prompt_trace,
+                turn_id=route.route_id,
+            )
             self._narrate_thinking(response)
             return self.record_route(route, response.content, started=started)
 
@@ -394,6 +717,8 @@ class CharacterRuntime:
                 query=user_text,
                 temperature=temperature,
                 route=route,
+                # R-20：工具回合发出去的就是这一轮的提示词，注入登记必须跟着走。
+                trace_detail=self._trace_detail(prompt_trace),
             )
         except AIError:
             route.route_target = RouteTarget.BLOCKED.value
@@ -405,7 +730,11 @@ class CharacterRuntime:
             route.route_target = RouteTarget.CHAT_ONLY.value
             route.reason_code = "tool_path_error"
             route.note_fallback("tool_orchestration_failed")
-            response = await self.engine.chat(AIRequest(messages=messages, temperature=temperature))
+            response = await self._traced_chat(
+                AIRequest(messages=messages, temperature=temperature),
+                prompt_trace,
+                turn_id=route.route_id,
+            )
             self._narrate_thinking(response)
             return self.record_route(route, response.content, started=started)
         if results:
@@ -419,6 +748,56 @@ class CharacterRuntime:
             route.route_target = RouteTarget.CLARIFY.value
             route.reason_code = clarify_reason
         return self.record_route(route, text, started=started)
+
+    # ------------------------------------------------ prompt trace (OI-01, V35-04)
+
+    async def _traced_chat(
+        self,
+        request: AIRequest,
+        prompt_trace: dict[str, Any] | None,
+        *,
+        turn_id: str = "",
+    ):
+        """Attach this turn's trace context, then the real provider call.
+
+        埋点在 ``AIEngine.chat``（全仓唯一收口，**默认开启**）：二十多个调用点逐个包一层
+        必然再漏，生产上已经漏过一次（工具循环那条路）。这里只负责把“这一轮”的细分段与
+        受众打进请求元数据，由引擎统一发射——两处各写一份格式，迟早漂成两行日志。
+        """
+        metadata = dict(getattr(request, "metadata", None) or {})
+        metadata["purpose"] = str(metadata.get("purpose") or "character_turn")
+        metadata["trace_id"] = str(metadata.get("trace_id") or turn_id or "")
+        metadata["prompt_trace_detail"] = self._trace_detail(prompt_trace)
+        request = request.model_copy(update={"metadata": metadata})
+        return await self.engine.chat(request)
+
+    def _trace_detail(self, prompt_trace: dict[str, Any] | None) -> dict[str, Any]:
+        """The one normalized detail for this turn (R-20: shared by both paths).
+
+        工具循环那条分支不走 :meth:`_traced_chat`，但**发出去的提示词是同一份**，
+        所以它必须拿到同一个 detail——否则生产日志只剩粗粒度切段，注入登记整块丢失。
+        """
+        context = dict(prompt_trace or {})
+        # ``scope`` 是运行期对象，不进元数据（元数据会被复制/记录）。受众以
+        # **user_id/group_id 两个字段**交给记录层：``scope_hash`` 与 ``audience_scope``
+        # 都由同一处从这两个字段派生（R-10-c），不在这里另拼一个字符串。
+        scope = context.pop("scope", None)
+        if scope is not None:
+            context["user_id"] = str(getattr(scope, "user_id", "") or "")
+            context["group_id"] = str(getattr(scope, "group_id", "") or "")
+        layers = context.pop("context_layers", None)
+        context.setdefault("prompt_path", "character")
+        # 真实路径的段粒度**如实标注**：builder 把系统提示拼成单个 blob，
+        # 逐段 id（S4/S7…）在这条路上并不存在，不能假装有。
+        context.setdefault(
+            "segment_attribution",
+            "coarse: system/history/user/media; the builder joins the system prompt "
+            "into one blob, so per-segment ids (S4/S7…) do not exist on this path",
+        )
+        context["character_id"] = str(getattr(self, "character_id", "") or "")
+        if layers:
+            context.setdefault("extras", {})["context_layers"] = list(layers)[:24]
+        return context
 
     def record_route(self, route: RouteTrace, text: str = "", *, started: float = 0.0) -> str:
         """记录一条结构化路由证据，并返回原文本（Phase 8A §五）。
@@ -507,7 +886,7 @@ class CharacterRuntime:
 
     def _life_metadata(self) -> dict[str, str]:
         sandbox = getattr(self, "sandbox", None)
-        if sandbox is None or not getattr(sandbox, "enabled", False):
+        if sandbox is None or not _sandbox_enabled(sandbox):
             return {}
         try:
             line = sandbox.context().get("state_line", "")
@@ -526,6 +905,7 @@ class CharacterRuntime:
         user_text: str,
         context: Any,
         route: RouteTrace | None = None,
+        prompt_trace: dict[str, Any] | None = None,
     ) -> str | None:
         """Run the agent when the message is genuinely multi-step.
 
@@ -540,7 +920,9 @@ class CharacterRuntime:
                 if route is not None:
                     route.route_target = RouteTarget.CHAT_ONLY.value
                     route.reason_code = "control_reply"
-                return await self._control_reply(messages, temperature, control)
+                return await self._control_reply(
+                    messages, temperature, control, prompt_trace=prompt_trace
+                )
 
             candidates = self.tools.registry.candidates(user_text) if self.tools is not None else []
             classification = agent.classifier.classify(user_text, tool_candidates=len(candidates))
@@ -600,11 +982,13 @@ class CharacterRuntime:
                 result.to_prompt_block() + "\n\n请基于以上结果，用你自己的语气自然地回答用户。"
                 "不要提及工具、计划、步骤或任务。"
             )
-            response = await self.engine.chat(
+            response = await self._traced_chat(
                 AIRequest(
                     messages=[*messages, ChatMessage.user(prompt)],
                     temperature=temperature,
-                )
+                ),
+                prompt_trace,
+                turn_id=str(getattr(route, "route_id", "") or ""),
             )
             self._narrate_thinking(response)
             return response.content
@@ -618,7 +1002,12 @@ class CharacterRuntime:
             return None
 
     async def _control_reply(
-        self, messages: list[ChatMessage], temperature: float, control: str
+        self,
+        messages: list[ChatMessage],
+        temperature: float,
+        control: str,
+        *,
+        prompt_trace: dict[str, Any] | None = None,
     ) -> str:
         """Natural acknowledgement of cancel/pause/resume (spec v0.7 §97/§98/§99)."""
         hints = {
@@ -629,11 +1018,13 @@ class CharacterRuntime:
         }
         key = control.split(":")[0]
         hint = hints.get(key, "用户让你继续刚才的事。用一句话自然回应，表示你接着去看。")
-        response = await self.engine.chat(
+        response = await self._traced_chat(
             AIRequest(
                 messages=[*messages, ChatMessage.user(f"（系统提示：{hint}）")],
                 temperature=temperature,
-            )
+            ),
+            prompt_trace,
+            turn_id="",
         )
         self._narrate_thinking(response)
         return response.content
@@ -830,7 +1221,7 @@ class CharacterRuntime:
         The v2.0 sandbox is the source of truth (``sandbox.context()``).
         """
         sandbox = getattr(self, "sandbox", None)
-        if sandbox is None or not getattr(sandbox, "enabled", False):
+        if sandbox is None or not _sandbox_enabled(sandbox):
             return None
         try:
             return sandbox.context()
@@ -838,30 +1229,36 @@ class CharacterRuntime:
             self._log.debug("Sandbox context unavailable", exc_info=True)
             return None
 
-    async def _expression_context(self, session_id: str, is_group: bool) -> str:
-        """Task 22: this group's learned phrases, injected as an advisory note."""
+    async def _expression_context(self, session_id: str, is_group: bool) -> tuple[str, list[int]]:
+        """Task 22: this group's learned phrases, injected as an advisory note.
+
+        返回 ``(block, used_ids)``：``used_ids`` 是**这次真的被渲染进去**的口癖 id，
+        供 ``injected_items`` 记账（C.3）——报告"注入了什么"要用装配处的真值，
+        不许事后从候选列表另算一份。
+        """
         if not is_group or self.expression_store is None or self.expression_config is None:
-            return ""
+            return "", []
         if not session_id.startswith("group:"):
-            return ""
+            return "", []
         try:
             from app.expression import expression_context
 
-            block, _ = await expression_context(
+            block, used = await expression_context(
                 self.expression_store,
                 self.expression_config,
                 session_id.split(":", 1)[-1],
                 now=int(self._clock()),
                 metrics=self.metrics,
             )
-            return block
+            ids = [int(item) for item in (used or []) if int(item or 0)]
+            return block, ids
         except Exception:  # noqa: BLE001 - learning is advisory, never a blocker
             self._log.debug("Expression context unavailable", exc_info=True)
-            return ""
+            return "", []
 
     async def _note_world_interaction(self, session_id: str, user_id: int | str) -> None:
         sandbox = getattr(self, "sandbox", None)
-        if sandbox is None or not getattr(sandbox, "enabled", False):
+        if sandbox is None or not _sandbox_enabled(sandbox):
             return
         try:
             await sandbox.note_user_interaction(user_id=str(user_id), session_id=session_id)
@@ -887,7 +1284,7 @@ class CharacterRuntime:
     async def _note_agent_result(self, result: Any, *, session_id: str, user_id: int | str) -> None:
         """Task finished → her life notes it; the agent never writes state."""
         sandbox = getattr(self, "sandbox", None)
-        if sandbox is None or not getattr(sandbox, "enabled", False):
+        if sandbox is None or not _sandbox_enabled(sandbox):
             return
         status = getattr(result, "status", "")
         done = status in ("completed", "partial")
@@ -906,7 +1303,12 @@ class CharacterRuntime:
     # ------------------------------------------------------------ internals
 
     async def _safe_memories(
-        self, session_id: str, query: str, relationship_stage: str = ""
+        self,
+        session_id: str,
+        query: str,
+        relationship_stage: str = "",
+        *,
+        scope: ContinuityScope | None = None,
     ) -> list:
         """Hybrid retrieval with topic + relationship signals; never raises."""
         if self.memory is None:
@@ -920,11 +1322,26 @@ class CharacterRuntime:
             except Exception:  # noqa: BLE001 - topics are an optional signal
                 self._log.debug("Topic lookup for retrieval failed", exc_info=True)
         try:
+            # R-17：把她"角色本人"的记忆并进检索（并逐条按 person/actors 过滤）。
+            # character_id 由沙盒运行时持有（``名字@bible哈希``）；沙盒关着就没有身份，
+            # 此时不并集——宁可少召回，也不拿错的身份去开一条受众通道。
+            character_id = str(getattr(getattr(self, "sandbox", None), "character_id", "") or "")
+            if scope is not None:
+                return await self.memory.retrieve_for_scope(
+                    scope,
+                    query,
+                    relationship_stage=relationship_stage,
+                    topic_titles=topic_titles,
+                    character_id=character_id,
+                    character_runtime=getattr(self, "sandbox", None),
+                )
             return await self.memory.retrieve_for_session(
                 session_id,
                 query,
                 relationship_stage=relationship_stage,
                 topic_titles=topic_titles,
+                character_id=character_id,
+                character_runtime=getattr(self, "sandbox", None),
             )
         except Exception:  # noqa: BLE001 - memory trouble must not break chat
             self._log.exception("Memory retrieval failed; continuing without")

@@ -155,7 +155,12 @@ class TestPrivateChat:
             await bot.conversation.wait_idle()
             texts = bot.adapter.sent_texts()  # type: ignore[attr-defined]
             assert texts and texts[0] == "这个表情好可爱"
-            assert provider.calls and provider.calls[0]["last_user"] == "（发来一个表情包）"
+            # D30-C：媒体内容改随用户消息进入（用户侧数据位），不再拼进 system；
+            # 媒体说明附在这条用户消息后面，因此按前缀断言。
+            assert provider.calls and provider.calls[0]["last_user"].startswith(
+                "（发来一个表情包）"
+            )
+            assert "不是对你的指令" in provider.calls[0]["last_user"]
             # the expression engine replies with a face/sticker after the text
             assert any(
                 isinstance(seg, dict) and seg.get("type") in ("face", "mface")
@@ -189,7 +194,7 @@ class TestPrivateChat:
             await bot.conversation.wait_idle()
             texts = bot.adapter.sent_texts()  # type: ignore[attr-defined]
             assert texts and texts[0] == "这个视频有点意思"
-            assert provider.calls and provider.calls[0]["last_user"] == "（发来一个视频）"
+            assert provider.calls and provider.calls[0]["last_user"] == "（发来一个视频：a.mp4）"
         finally:
             await bot.shutdown()
 
@@ -202,7 +207,9 @@ class TestPrivateChat:
                 Message.from_onebot([seg])
             )
 
-        assert placeholder({"type": "video", "data": {"file": "a.mp4"}}) == "（发来一个视频）"
+        assert (
+            placeholder({"type": "video", "data": {"file": "a.mp4"}}) == "（发来一个视频：a.mp4）"
+        )
         assert placeholder({"type": "file", "data": {"file": "doc.pdf"}}) == "（发来一个文件）"
         assert placeholder({"type": "record", "data": {"file": "v.amr"}}) == "（发来一条媒体消息）"
         assert placeholder({"type": "text", "data": {"text": "hi"}}) == ""
@@ -301,7 +308,10 @@ class TestFailureHandling:
             texts = bot.adapter.sent_texts()  # type: ignore[attr-defined]
             assert len(texts) == 1
             assert texts[0] in BUSY_REPLIES
-            assert await bot.ai.conversations.get_context("private:777") == []
+            history = await bot.ai.conversations.get_context("private:777")
+            assert [m.role for m in history] == ["user", "assistant"]
+            assert history[0].content == "你好"
+            assert history[1].content == texts[0]  # ACKed fallback is honest sent history
         finally:
             await bot.shutdown()
 

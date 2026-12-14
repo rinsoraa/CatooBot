@@ -66,6 +66,30 @@ def redact(text: str) -> str:
     return _SECRET_PATTERN.sub(r"\1=***", text)
 
 
+def describe_text(text: str) -> str:
+    """Structure-only description of model output — **never** its text.
+
+    V35-04 脱敏: two parse-failure paths used to log the first 200 characters of
+    the model's answer, and ``redact()`` only masks credentials — so private chat
+    body could reach a log file. Length, fence presence and the first character's
+    class are enough to tell "prose instead of JSON" from "truncated JSON", and
+    none of them can carry a sentence.
+    """
+    body = str(text or "")
+    flat = body.strip()
+    if not flat:
+        head = "empty"
+    elif flat[0] == "{":
+        head = "object_open"
+    elif flat[0] == "`":
+        head = "backtick"
+    elif flat[0] == "[":
+        head = "array_open"
+    else:
+        head = "other"
+    return f"len={len(body)} fence={'yes' if '```' in body else 'no'} head={head}"
+
+
 class _RedactingFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         if record.args:

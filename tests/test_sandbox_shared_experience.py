@@ -799,7 +799,14 @@ class TestPersistentEpisodeIdentity:
 
 
 async def shared_memory_rows(runtime, *, instance_id: str = "") -> list[dict]:  # type: ignore[no-untyped-def]
-    """Active shared memories as *persisted*, identity columns included."""
+    """Active **shared-activity** memories as *persisted*, identity columns included.
+
+    批 C.3 契约变更（R-14）：选择器从"provenance 里有 `episode_key`"收紧为
+    "dedupe_key 的身份是 `shared:*`"。原来用 `episode_key` 当代理判据，是因为只有
+    shared 分支建 provenance；R-14 让 `relationship_changed` 也带 `episode_key`
+    （审计链接），代理条件就不再唯一，会把关系记忆误数进来。
+    这是**收紧**，不是放宽：条数断言仍然精确（==1 / ==2），只是选谁更准。
+    """
     rows = await runtime.store.database.fetchall(
         "SELECT id, character_id, dedupe_key, importance, provenance FROM memories"
         " WHERE character_id = ? AND status = 'active' ORDER BY id DESC",
@@ -811,6 +818,9 @@ async def shared_memory_rows(runtime, *, instance_id: str = "") -> list[dict]:  
             provenance = json.loads(row["provenance"] or "{}")
         except ValueError:
             provenance = {}
+        identity = str(row["dedupe_key"]).split("|", 2)[-1]
+        if not identity.startswith("shared:"):
+            continue
         if not str(provenance.get("episode_key", "")):
             continue
         if instance_id and str(provenance.get("action_instance_id", "")) != instance_id:

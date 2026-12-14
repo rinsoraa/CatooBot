@@ -277,13 +277,13 @@ class TestMigration35:
         } <= names
         assert "procedural_skill_usage" not in names, "派生键使用链已在 35 里删除"
         version = await database.fetchone("SELECT MAX(version) AS v FROM schema_migrations")
-        assert int((version or {}).get("v") or 0) == 36
+        assert int((version or {}).get("v") or 0) == 39
         await database.close()
         # 再连一次（同一文件）：迁移必须幂等
         again = Database(DatabaseConfig(url=url))
         await again.connect()
         version = await again.fetchone("SELECT MAX(version) AS v FROM schema_migrations")
-        assert int((version or {}).get("v") or 0) == 36
+        assert int((version or {}).get("v") or 0) == 39
         await again.close()
 
     async def test_upgrade_from_a_v34_database_applies_the_latest_migrations(
@@ -292,18 +292,30 @@ class TestMigration35:
         """旧库升级兼容：v34 的库（含业务数据）连上来会补上 35，且改回缺失的列/表。"""
 
         url = f"sqlite:///{tmp_path / 'upgrade.db'}"
-        database = Database(DatabaseConfig(url=url))
-        await database.connect()
-        # 模拟"升级前"（v34）：删掉 35 才有的东西 —— 绑定表、subject_key 列与迁移记录
-        await database.execute("DROP TABLE IF EXISTS procedural_skill_bindings")
-        await database.execute("DROP INDEX IF EXISTS idx_procedural_skills_subject")
-        await database.execute("ALTER TABLE procedural_skills DROP COLUMN subject_key")
-        await database.execute("DELETE FROM schema_migrations WHERE version >= 35")
-        await database.execute(
-            "INSERT INTO memories (scope_key, category, content, content_hash, created_at,"
-            " updated_at) VALUES ('character:x', 'fact', '既有数据', 'h1', 1, 1)"
-        )
-        await database.close()
+        import sqlite3
+
+        from app.database.database import _MIGRATIONS
+
+        # Build the actual historical schema. Removing a migration marker from a
+        # newer database leaves newer columns behind and is not a valid v34 fixture.
+        conn = sqlite3.connect(tmp_path / "upgrade.db")
+        try:
+            conn.execute(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, "
+                "name TEXT, applied_at INTEGER)"
+            )
+            for migration, name, script in _MIGRATIONS:
+                if migration > 34:
+                    break
+                conn.executescript(script)
+                conn.execute("INSERT INTO schema_migrations VALUES (?, ?, 0)", (migration, name))
+            conn.execute(
+                "INSERT INTO memories (scope_key, category, content, content_hash, created_at,"
+                " updated_at) VALUES ('character:x', 'fact', '既有数据', 'h1', 1, 1)"
+            )
+            conn.commit()
+        finally:
+            conn.close()
         # 再连一次 = 真实升级路径
         upgraded = Database(DatabaseConfig(url=url))
         await upgraded.connect()
@@ -324,7 +336,7 @@ class TestMigration35:
         }
         assert "subject_key" in columns, "升级要补回 subject_key 列"
         version = await upgraded.fetchone("SELECT MAX(version) AS v FROM schema_migrations")
-        assert int((version or {}).get("v") or 0) == 36
+        assert int((version or {}).get("v") or 0) == 39
         kept = await upgraded.fetchall("SELECT COUNT(*) AS n FROM memories")
         assert int(kept[0]["n"]) == 1, "既有业务数据不受影响"
         await upgraded.close()

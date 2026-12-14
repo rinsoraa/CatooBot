@@ -13,6 +13,7 @@ import pytest
 
 from app.config.settings import ContinuityConfig, ConversationConfig, DatabaseConfig
 from app.continuity.manager import ContinuityManager
+from app.continuity.scope import ContinuityScope
 from app.continuity.store import ContinuityStore
 from app.conversation.classifier import classify
 from app.conversation.decision import ConversationDecisionEngine
@@ -215,7 +216,7 @@ async def test_open_loop_created_and_recalled():
         store = ContinuityStore(db, ContinuityConfig())
         manager = ContinuityManager(store)
         await manager.observe_message("777", "我的木屋还没建完，下次继续", session_id="private:777")
-        loops = await manager.open_loop_context("777")
+        loops = await manager.open_loop_context(ContinuityScope.resolve("private:777", "777"))
         assert any("木屋" in loop.summary for loop in loops)
         await db.close()
 
@@ -237,9 +238,13 @@ async def test_shared_experience_recall_is_relevance_gated():
         await manager.observe_message(
             "777", "我们又一起折腾Minecraft服务器问题了", session_id="private:777"
         )
-        related = await manager.recall_shared("777", "Minecraft服务器又出问题了")
+        related = await manager.recall_shared(
+            ContinuityScope.resolve("private:777", "777"), "Minecraft服务器又出问题了"
+        )
         assert related, "topic-related shared experience should be recalled"
-        unrelated = await manager.recall_shared("777", "晚饭吃什么好")
+        unrelated = await manager.recall_shared(
+            ContinuityScope.resolve("private:777", "777"), "晚饭吃什么好"
+        )
         assert not any(exp in unrelated for exp in related) or not unrelated
         await db.close()
 
@@ -278,6 +283,6 @@ async def test_continuity_survives_restart():
         )
         second = ContinuityManager(ContinuityStore(db, ContinuityConfig()))
         await second.start()
-        loops = await second.open_loop_context("777")
+        loops = await second.open_loop_context(ContinuityScope.resolve("private:777", "777"))
         assert any("动画" in loop.summary or "Mod" in loop.summary for loop in loops)
         await db.close()

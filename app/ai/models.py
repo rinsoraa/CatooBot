@@ -108,3 +108,4 @@ class AIResponse(BaseModel):
     raw_response: dict[str, Any] = Field(default_factory=dict, repr=False)
     # Normalized native tool calls: [{"id", "name", "arguments"}]
     tool_calls: list[dict[str, Any]] = Field(default_factory=list)
+    routing_audit: dict[str, Any] = Field(default_factory=dict, exclude=True, repr=False)

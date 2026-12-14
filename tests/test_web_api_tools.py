@@ -106,8 +106,22 @@ class TestAuthAndList:
                 "calls",
                 "failures",
                 "last_used_at",
+                # V35-08 片 1：来源与冻结态由后端给（前端不按名字猜）
+                "plugin",
+                "frozen",
+                "frozen_reason",
             }
             assert calculator["has_credential"] is None  # 无需凭据 → null，不编造
+            # 内置工具归属 "system"，且冻结态与原因必须自洽
+            assert calculator["plugin"] == "system"
+            assert calculator["frozen"] is False
+            assert calculator["frozen_reason"] is None
+            minecraft_world = next(
+                (row for row in data["items"] if row["name"] == "minecraft_world"), None
+            )
+            if minecraft_world is not None:  # MC 工具是 builtin，归属声明为 MC 插件
+                assert minecraft_world["plugin"] == "bot.catoo.minecraft"
+                assert minecraft_world["frozen"] is (minecraft_world["frozen_reason"] is not None)
             weather = next(row for row in data["items"] if row["name"] == "weather")
             # 内置工具都没有声明 requires_credentials（凭据走 settings.api_key_env）
             assert weather["requires_credentials"] == []

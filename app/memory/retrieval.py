@@ -165,6 +165,7 @@ class HybridRetriever:
         relationship_stage: str = "",
         topic_titles: list[str] | None = None,
         use_cache: bool = True,
+        allow_semantic: bool = True,
     ) -> list[ScoredMemory]:
         scored, _ = await self.retrieve_with_trace(
             query,
@@ -173,6 +174,7 @@ class HybridRetriever:
             relationship_stage=relationship_stage,
             topic_titles=topic_titles,
             use_cache=use_cache,
+            allow_semantic=allow_semantic,
         )
         return scored
 
@@ -185,6 +187,7 @@ class HybridRetriever:
         relationship_stage: str = "",
         topic_titles: list[str] | None = None,
         use_cache: bool = True,
+        allow_semantic: bool = True,
     ) -> tuple[list[ScoredMemory], RetrievalTrace]:
         started = self._clock()
         limit = top_k or self._config.top_k
@@ -220,7 +223,7 @@ class HybridRetriever:
 
         # 2) semantic candidates (vector similarity over the same candidate set)
         semantic_scores: dict[int, float] = {}
-        if self.semantic_available:
+        if allow_semantic and self.semantic_available:
             vector = await self._embeddings.embed_one(query)  # type: ignore[union-attr]
             if vector:
                 trace.semantic_available = True

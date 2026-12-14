@@ -164,13 +164,17 @@ class TestDegradation:
         finally:
             await bot.shutdown()
 
-    async def test_database_down_still_chats(self, tmp_path) -> None:
-        """Memory/DB trouble must not take chat down (spec v0.5 §84)."""
+    async def test_database_down_blocks_unjournaled_sends_and_recovers(self, tmp_path) -> None:
+        """Never send without dedupe durability; fresh replies resume after recovery."""
         provider = MockAIProvider(behaviors={"A": ["还在呢"]})
         bot = await make_semantic_bot(tmp_path, provider)
         try:
             await bot.database.close()  # yank the database out
             await bot.event_bus.emit(private_event("在吗", user_id=5))
+            await bot.conversation.wait_idle()
+            assert bot.adapter.sent_texts() == []
+            await bot.database.connect()
+            await bot.event_bus.emit(private_event("新的测试消息", user_id=5))
             await bot.conversation.wait_idle()
             assert bot.adapter.sent_texts() == ["还在呢"]
         finally:

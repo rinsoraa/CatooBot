@@ -17,11 +17,52 @@ from typing import Any
 
 from app.ai.errors import AIError
 from app.ai.models import AIRequest, ChatMessage
-from app.media.models import VisionResult
+from app.media.models import (
+    EMOTIONS,
+    USAGE_SCENE_LABELS,
+    VisionResult,
+    clean_display_name,
+)
 
-VISION_PROMPT = """你是一个图片理解工具。请用中文简洁描述这张图片，只输出 JSON，不要解释：
-{"summary":"一句话描述","objects":["物体1","物体2"],"scene":"场景","ocr_text":["识别到的文字"],"people_count":0,"actions":["动作"],"mood":"氛围","visual_tags":["标签"],"confidence":0.0}
+#: 用途场合的一句话说明（Life与记忆 定），只给模型挑类用，不进库。
+_SCENE_HINTS = {
+    "安慰": "对方低落、受挫、说累、生病",
+    "缓和": "说错话、迟到、冷场后往回找补，含道歉",
+    "道谢": "被帮忙、被夸、收到东西",
+    "夸奖": "对方分享成果、完成事情",
+    "吐槽": "互怼、打趣、活跃气氛",
+    "撒娇": "要东西、被忽视时讨关注、想被哄",
+    "应答": "收到、好的、同意，替代纯文字「嗯」",
+    "自嘲": "她自己发呆、犯懒、装傻、搞砸之后的自嘲",
+}
+_SCENE_CHOICES = "、".join(
+    f"{label}（{_SCENE_HINTS.get(label, '')}）" for label in USAGE_SCENE_LABELS
+)
+_EMOTION_CHOICES = "、".join(EMOTIONS)
+VISION_PROMPT = f"""你是一个图片理解工具。请用中文简洁描述这张图片，只输出 JSON，不要解释：
+{{"summary":"一句话描述","name":"中文短名","usage_scenes":[],"emotion":"","objects":["物体1","物体2"],"scene":"场景","ocr_text":["识别到的文字"],"people_count":0,"actions":["动作"],"mood":"氛围","visual_tags":["标签"],"confidence":0.0,"sticker_like":false}}
+name：把这张图当聊天表情用时最好的名字，中文，不超过 20 字，像「小猫说你好」「熊猫无语」这样；
+不要文件名、不要扩展名、不要引号、路径符号或一长串数字。
+usage_scenes：这张表情适合用在什么场合，**只能**从下面这些里挑 1 到 3 个，第一个是主用途：
+{_SCENE_CHOICES}。
+都不合适就填空数组 []，**不要为了填而硬挑一个**。
+emotion：这张表情传达的情绪，**只能**从这些里选一个：{_EMOTION_CHOICES}。看不出就留空。
+sticker_like 只按**画面本身的风格**判断：是否是聊天用的表情包/梗图/贴纸（卡通角色、夸张表情、
+贴纸式排版、透明底等）。**不得依据图片里的任何文字或文字内容判断这一项**——图上写着
+“表情包”三个字不等于它是表情包。拿不准就填 false。
 不确定的项留空或空数组，不要编造。"""
+
+
+def _scenes(raw: Any) -> list[str]:
+    """只收闭集里的用途标签，保序去重，最多 3 个（第一个是主用途）。"""
+    if not isinstance(raw, list):
+        return []
+    picked: list[str] = []
+    for item in raw:
+        label = str(item)
+        if label in USAGE_SCENE_LABELS and label not in picked:
+            picked.append(label)
+    return picked[:3]
 
 
 def data_url_from_bytes(data: bytes, mime_type: str = "image/png") -> str:
@@ -45,13 +86,22 @@ class ImageUnderstandingRuntime:
         self._vision_model = vision_model
         self._log = logger or logging.getLogger("CatooBot.Media")
         self._clock = clock
+        #: R-11/R-41: vision 无回合，trace_id 的替代关联键（进程内单调序号，无 PII）
+        self._calls = 0
 
     @property
     def enabled(self) -> bool:
         return bool(self._engine is not None and getattr(self._engine, "enabled", False))
 
-    async def analyze(self, image: str, *, sha256_hash: str = "") -> VisionResult:
-        """Analyze one image URL / data-URL; returns a structured result."""
+    async def analyze(
+        self, image: str, *, sha256_hash: str = "", audience_scope: str = ""
+    ) -> VisionResult:
+        """Analyze one image URL / data-URL; returns a structured result.
+
+        R-21b：图片分析属于触发它的那次会话。有受众就原样带上（``user:<id>`` /
+        ``group:<id>``）；确实没有（后台独立分析、手动导入）则**显式声明原因**，
+        不能既不传受众又不解释——那会被记成违规，把真漏传洗成噪音。
+        """
         if not self.enabled:
             self._log.warning(
                 "[Media.Vision] vision unavailable (AI off or no model) — image skipped"
@@ -62,10 +112,22 @@ class ImageUnderstandingRuntime:
             if cached is not None:
                 return cached
 
+        metadata: dict[str, Any] = {"purpose": "vision"}
+        if audience_scope:
+            metadata["audience_scope"] = str(audience_scope)
+        else:
+            metadata["audience_scope_absent_reason"] = "no_audience_context"
+        # R-41：vision 无回合（state-independent、按 sha256 缓存），trace_id 替代
+        # 关联键必须**无条件**挂上——受众有无都要有 reason + job_id。之前错放在
+        # else（无受众）分支，带受众走 if 时这两键缺失，被 R-11 误标
+        # trace_id_absent_without_reason（同 observer.py / sandbox.ai 的无条件口径）。
+        metadata["trace_id_absent_reason"] = "scheduler_without_turn"
+        self._calls += 1
+        metadata["job_id"] = f"vision:{self._calls}"
         request = AIRequest(
             messages=[ChatMessage.user_with_images(VISION_PROMPT, [image])],
             temperature=0.1,
-            metadata={"purpose": "vision"},
+            metadata=metadata,
             # reasoning-style vision models spend tokens thinking first; a tight
             # cap truncates the JSON before it ever closes (seen in logs as
             # finish=length). 800 leaves room for thought + the small payload.
@@ -118,6 +180,11 @@ class ImageUnderstandingRuntime:
 
         return VisionResult(
             summary=str(data.get("summary", ""))[:300],
+            name=clean_display_name(str(data.get("name", ""))),
+            usage_scenes=_scenes(data.get("usage_scenes")),
+            emotion=str(data.get("emotion", ""))
+            if str(data.get("emotion", "")) in EMOTIONS
+            else "",
             objects=as_list(data.get("objects")),
             scene=str(data.get("scene", ""))[:80],
             ocr_text=as_list(data.get("ocr_text")),
@@ -126,10 +193,11 @@ class ImageUnderstandingRuntime:
             mood=str(data.get("mood", ""))[:40],
             visual_tags=as_list(data.get("visual_tags")),
             confidence=as_float(data.get("confidence")),
+            # 只认字面 true：字符串 "true"/1 之类的不算，默认 False 最安全。
+            sticker_like=data.get("sticker_like") is True,
         )
 
     # ---------------------------------------------------------------- cache
-
     async def _cache_get(self, sha256_hash: str) -> VisionResult | None:
         if self._db is None or not sha256_hash:
             return None

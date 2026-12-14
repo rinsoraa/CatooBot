@@ -359,6 +359,31 @@ tools:
     calculator:
       enabled: true
 
+# ==================== 插件启用清单（V35-08） ====================
+# 插件目录里有 plugin.json 就算「已安装」；这里只记「被停用」的 manifest id。
+# 默认空 = 随包的 chat / minecraft 都启用，和旧版本行为一致。
+# WebUI 的插件开关会写入 config/overrides.yaml 的同名段，优先级高于本文件。
+plugins:
+  disabled: []
+  # disabled:
+  #   - bot.catoo.chat        # 停用 QQ 唯一入口（会弹确认）
+  #   - bot.catoo.minecraft   # 只是不再响应 QQ 的 join/leave 触发，世界连接仍看 minecraft.enabled
+
+  # ---- 第三方插件导入（V35-08 片 1b）----
+  # 导入只落盘、不执行：装好的插件以停用状态出现，改完 plugins.disabled 才可用。
+  # 上限用于挡住 zip 炸弹：条目数、单文件解压后大小、整包/整目录总大小。
+  import_max_bytes: 33554432        # 32 MiB，整包或整个目录源
+  import_max_file_bytes: 8388608    # 8 MiB，单个文件解压后
+  import_max_entries: 512           # 条目数（文件+目录）  # 可选白名单：非空时，导入源路径必须落在其中之一，否则 403 plugin.path_forbidden。
+  # 空列表 = 不额外限制（接口本身已要求管理员会话）。收紧要连同壳侧选择器一起改。
+  import_allowed_roots: []
+  # import_allowed_roots:
+  #   - "%USERPROFILE%/Downloads"
+
+  # 插件自有数据的相对位置（D21）：/plugins 的 data_dir 按它拼出来，
+  # 安装/更新/回退/卸载都不会碰这里（卸载只搬代码，数据保留）。
+  data_root: "data/plugins"
+
 # ==================== Agent 运行时（v0.7） ====================
 # 多步任务才会进入 Agent：理解目标 → 规划 → 执行 → 观察 → 评估 → （必要时重规划）→ 结果。
 # QQ 用户只会看到自然回复；计划/步骤/工具调用只能在 WebUI 的 /agent 查看。

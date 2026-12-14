@@ -154,7 +154,11 @@ class TestTripRestart:
             # she is still at the shop; the remaining route is buy → home
             assert revived.character.location == "convenience_store"
             await run_trip(revived, clock)
-            moved = [event.target_entity_id for event in revived.events.of_type(ET.ENTITY_MOVED)]
+            moved = [
+                event.target_entity_id
+                for event in revived.events.of_type(ET.ENTITY_MOVED)
+                if event.target_entity_id != "entrance"  # V35-04 G8: 出门/进门必经玄关
+            ]
             assert moved == ["apartment"]
         finally:
             await revived.shutdown()

@@ -19,6 +19,7 @@ from app.web.api.credentials import CredentialApiRoutes
 from app.web.api.domain import DomainApiRoutes
 from app.web.api.media_api import MediaApiRoutes
 from app.web.api.minecraft import MinecraftApiRoutes
+from app.web.api.plugins_api import PluginsApiRoutes
 from app.web.api.runtime import RuntimeApiRoutes
 from app.web.api.session import SessionRoutes
 from app.web.api.tools_api import ToolsApiRoutes
@@ -36,6 +37,7 @@ class ApiRoutes(
     MediaApiRoutes,
     AgentApiRoutes,
     MinecraftApiRoutes,
+    PluginsApiRoutes,
     WebContext,
 ):
     """Composes every `/api/v1` domain module (W2)."""
@@ -73,6 +75,7 @@ class ApiRoutes(
             "_register_v1_media",
             "_register_v1_agent",
             "_register_v1_minecraft",
+            "_register_v1_plugins",
         ):
             register = getattr(self, name, None)
             if register is not None:

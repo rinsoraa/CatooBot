@@ -109,20 +109,25 @@ class TestExtractReport:
         finally:
             await database.close()
 
-    async def test_unparsable_reply_warns_with_a_redacted_excerpt(
-        self, make_extractor, caplog
-    ) -> None:
-        extractor, _manager, database = await make_extractor(
-            ["对不起我不会 JSON token=SUPERSECRET 后面还有很长的一段话"]
-        )
+    async def test_unparsable_reply_warns_with_structure_only(self, make_extractor, caplog) -> None:
+        """V35-04 脱敏之后的契约：解析失败只记**结构**，绝不回吐正文。
+
+        TD-02（2026-11-04）：原用例断言 WARNING 里含回答原文，与脱敏方向相反；
+        按契约变更处理——保留“必须告警且带 reason”，改为断言正文任何片段都不出现。
+        """
+        reply = "对不起我不会 JSON token=SUPERSECRET 后面还有很长的一段话"
+        extractor, _manager, database = await make_extractor([reply])
         try:
             with caplog.at_level(logging.INFO, logger="CatooBot.Memory"):
                 await extractor.schedule("private:5", "5", None, "msg", "reply")
                 await extractor.wait_idle()
             assert any("reason=parse_failed" in line for line in lines(caplog))
             warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
-            assert any("对不起我不会 JSON" in message for message in warnings)
-            assert not any("SUPERSECRET" in message for message in warnings), "密钥必须脱敏"
+            assert any("无法解析模型输出（结构：" in message for message in warnings), warnings
+            for message in warnings:
+                assert "对不起我不会 JSON" not in message, "回答正文不许进日志"
+                assert "后面还有很长的一段话" not in message, "回答正文不许进日志"
+                assert "SUPERSECRET" not in message, "密钥必须脱敏"
         finally:
             await database.close()
 

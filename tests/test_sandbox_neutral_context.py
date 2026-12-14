@@ -161,7 +161,7 @@ async def give_life(sandbox, clock, *, action_id: str = "idle", name: str = "") 
 async def rendered_sandbox_sections(sandbox) -> str:  # type: ignore[no-untyped-def]
     # a realistic query mentions the topic; evidence-gated retrieval needs it
     payload = (await sandbox.cognitive_context(query="玩单机游戏 木工 发呆")).as_prompt_payload()
-    parts, _layers = CharacterContextBuilder._sandbox_blocks(payload)  # noqa: SLF001
+    parts, _layers, _items = CharacterContextBuilder._sandbox_blocks(payload)  # noqa: SLF001
     return "\n".join(parts)
 
 
@@ -192,6 +192,12 @@ class TestSandboxContextIsCharacterNeutral:
             rendered = await rendered_sandbox_sections(sandbox)
             assert "完成了木工" in rendered  # dynamic action name flows through
             assert not PRONOUN_RE.search(rendered)
+            # 这三段是「她自己的生活」，在这里（未经受众投影的渲染）必须齐、且无人称
+            labels = ("【近期延续状态】", "【相关生活记忆】", "【最近发生的经历】")
+            assert all(label in rendered for label in labels), rendered
+            for label in labels:
+                note = rendered.split(label, 1)[1].split("\n", 1)[0]
+                assert not PRONOUN_RE.search(note), note
 
             provider = MockAIProvider(behaviors={"A": ["椅子做好啦"]})
             bot = await make_chat_bot(tmp_path, provider, sandbox=sandbox)
@@ -205,13 +211,10 @@ class TestSandboxContextIsCharacterNeutral:
                     context_trace=trace,
                 )
                 system = provider.calls[0]["messages"][0].content
-                labels = ("【近期延续状态】", "【相关生活记忆】", "【最近发生的经历】")
-                assert all(label in system for label in labels)
-                # the labels and their notes carry no fixed pronouns
-                for label in labels:
-                    section = system.split(label, 1)[1]
-                    note = section.split("\n", 1)[0]
-                    assert not PRONOUN_RE.search(note), note
+                # V35-02 受众规则：QQ 回合拿不到未经标注的个人生活回忆，
+                # 所以上面那三段**不该**出现在这一轮的系统提示里；
+                # 生活确实被读进来了（trace 里三层都在），只是被投影掉了。
+                assert not any(label in system for label in labels)
                 layers = {row["layer"] for row in trace["layers"]}
                 assert {"sandbox_memory", "continuity_snapshot", "recent_experience"} <= layers
             finally:
@@ -227,7 +230,7 @@ class TestSandboxContextIsCharacterNeutral:
         try:
             await give_life(sandbox, clock, action_id="idle")
             payload = (await sandbox.cognitive_context(query="在做什么")).as_prompt_payload()
-            parts, layers = CharacterContextBuilder._sandbox_blocks(payload)  # noqa: SLF001
+            parts, layers, _items = CharacterContextBuilder._sandbox_blocks(payload)  # noqa: SLF001
             rendered = "\n".join(parts)
             assert rendered
             assert not PRONOUN_RE.search(rendered)

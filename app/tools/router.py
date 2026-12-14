@@ -148,6 +148,11 @@ class ToolOrchestrator:
         #: Phase 8A：本轮的结构化路由证据（与 last_traces 同生命周期）。
         self.last_route: RouteTrace | None = None
 
+    def select_capability(self, goal: str, allowed: list[str]) -> str | None:
+        """Reuse candidate ranking without entering the legacy model/executor loop."""
+        candidates = self.router.candidates(goal, allowed=allowed)
+        return candidates[0][0].metadata.name if candidates else None
+
     async def run(
         self,
         engine: Any,
@@ -159,6 +164,7 @@ class ToolOrchestrator:
         allowed_tools: list[str] | None = None,
         decision: dict[str, Any] | None = None,
         route: RouteTrace | None = None,
+        trace_detail: dict[str, Any] | None = None,
     ) -> tuple[str, list[ToolResult]]:
         """Return ``(final_text, results)``; the text is always safe to send."""
         decision = decision if decision is not None else {}
@@ -168,13 +174,39 @@ class ToolOrchestrator:
         self.last_traces = []
         self.last_route = route
         safe_messages = list(messages) or [ChatMessage.user(query)]
+        # 工具循环里的模型调用同样是“回合级”：埋点统一交给 AIEngine（**默认发射**），
+        # 这里只给归属信息（purpose/trace_id），不需要打开关——要打开关就又变成
+        # “靠调用方自觉”，新加一个分支照样会漏。
+        trace_meta: dict[str, Any] = {
+            "purpose": "tool_turn",
+            "trace_id": str(getattr(route, "route_id", "") or ""),
+            # R-10：工具回合是同一回合的一部分，必须带**同一个受众**；
+            # 以前这里只给 purpose/trace_id，于是受众为空而 hash 还在。
+            "user_id": str(getattr(context, "user_id", "") or ""),
+            "group_id": str(getattr(context, "group_id", "") or ""),
+        }
+        # R-20：工具回合**就是**生产上的回话请求。以前这里从零拼 metadata，把调用方
+        # 那一轮的细分段与 `injected_items`（C.3 注入登记）整块丢掉——于是真实日志里
+        # 只剩下粗粒度切段，永远问不出"到底注入了哪几条"。原样搬运调用方的 detail，
+        # 引擎仍是唯一发射点；受众字段以上面这组为准，不让第二真值覆盖。
+        if trace_detail:
+            meta_detail = dict(trace_detail)
+            meta_detail.pop("audience_scope", None)
+            trace_meta["prompt_trace_detail"] = meta_detail
+        managed = getattr(engine, "model_registry", None)
+        if managed is not None:
+            trace_meta["managed_tool_stage"] = "before_dispatch"
         candidates = self.router.candidates(query, allowed=allowed_tools)
         if not candidates:
             if route is not None:
                 route.route_target = RouteTarget.CHAT_ONLY.value
                 route.reason_code = "no_tool_candidates"
                 route.candidates = []
-            response = await engine.chat(AIRequest(messages=safe_messages, temperature=temperature))
+            response = await engine.chat(
+                AIRequest(
+                    messages=safe_messages, temperature=temperature, metadata=dict(trace_meta)
+                )
+            )
             return response.content, []
 
         names = [tool.metadata.name for tool, _ in candidates]
@@ -202,6 +234,7 @@ class ToolOrchestrator:
                 messages=working,
                 temperature=temperature,
                 tools=[tool for tool, _ in candidates] if requests_tools else None,
+                metadata=dict(trace_meta),
             )
             decision_response: AIResponse = await engine.chat(request)
 
@@ -233,11 +266,20 @@ class ToolOrchestrator:
                         "工具调用次数已达上限，请直接用现有信息回答，不要再调用工具。"
                     )
                 )
-                final = await engine.chat(AIRequest(messages=working, temperature=temperature))
+                final = await engine.chat(
+                    AIRequest(messages=working, temperature=temperature, metadata=dict(trace_meta))
+                )
                 return final.content, results
 
             decision["selected"] = call.name
             decision["arguments"] = call.arguments
+            if managed is not None and trace_meta["managed_tool_stage"] == "before_dispatch":
+                # Fence every later summary or decision to the model that proposed
+                # the first action. The executor still owns permissions and effects.
+                audit = decision_response.routing_audit
+                trace_meta["managed_tool_stage"] = "after_dispatch"
+                trace_meta["managed_tool_model"] = audit["alias"]
+                trace_meta["managed_tool_generation"] = audit["generation"]
             result = await self.executor.execute(call, context, budget)
             results.append(result)
             self.last_traces.extend(self.executor.traces[-1:])

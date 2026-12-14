@@ -23,17 +23,33 @@ from __future__ import annotations
 import asyncio
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any
 
+from app.behavior.models import ResponsePlan
+from app.character.shared_context import SharedQQContext
+from app.continuity.scope import ContinuityScope
+from app.conversation.contracts import InboundEvent
+from app.conversation.delivery import Delivery
+from app.conversation.models import ConversationTurn as ChatTurn
+from app.conversation.models import DeliveryCancelled
+from app.conversation.runtime import Generation
+from app.conversation.topic_context import ContextAssembler
 from app.integrations.onebot.normalize import (
     NormalizedMessageEvent,
     normalize_message_event,
     normalize_typed_event,
 )
+from app.integrations.onebot.transport import delivery_for_transport
+from app.response.delivery import DeliveryTarget
 from app.sandbox.events import SandboxEventType as ET
 from app.sandbox.external_adapters import adapt_qq_message
+
+#: QQ 侧链接诊断属性允许保留的字段（白名单）。
+#: 网址、标题、正文一律不留：地址可能带私人查询参数，标题是外站可控内容，
+#: 正文更不该为了"诊断"在进程里留一份副本（审计 2026-12-12 的中风险）。
+_DIAG_LINK_FIELDS: tuple[str, ...] = ("state", "reason", "reason_text")
 
 
 class ConnectionState(str, Enum):  # noqa: UP042 - §49, deliberately small
@@ -86,6 +102,7 @@ class _LaneItem:
     """One inbound message waiting for its turn in a lane."""
 
     event: NormalizedMessageEvent
+    inbound: InboundEvent | None = None
     #: False = the overflow degraded this turn to a fact-only ingest (§3)
     respond: bool = True
     started: bool = False
@@ -188,6 +205,11 @@ class OutboundItem:
     attempts: int = 0
     delivered: bool = False
     trace: dict[str, Any] = field(default_factory=dict)
+    scope: ContinuityScope | None = None
+    generation: Generation | None = None
+    response: Any = None
+    history_attempted: bool = False
+    culture_guard: Any = field(default=None, repr=False)
 
 
 class OneBotGateway:
@@ -205,11 +227,19 @@ class OneBotGateway:
         clock: Any = time.time,
         logger: Any = None,
         retry_delay: float = 0.05,
+        context_service: Any = None,
+        baseline: Any = None,
+        delivery: Delivery | None = None,
+        d2_enabled: bool = True,
+        group_context: ContextAssembler | None = None,
+        recovery_ready=None,
+        link_reader: Any = None,
     ) -> None:
         import logging
 
         self.runtime = runtime
         self.transport = transport
+        self.baseline = baseline
         self.config = config
         self._clock = clock
         self._log = logger or getattr(runtime, "_log", None) or logging.getLogger("CatooBot.OneBot")
@@ -225,6 +255,22 @@ class OneBotGateway:
         self._in_flight: set[asyncio.Task[Any]] = set()
         self._sent_turns: deque[str] = deque(maxlen=512)  # §48: bounded memory
         self._retry_delay = float(retry_delay)
+        self.context_service = context_service
+        self._recovery_ready = recovery_ready
+        #: 受限网页正文抓取。与软件内第一方私聊**共用同一个实例**
+        #: （app/media/link_reader.py）；不给就是关着的 reader，链接只说"没读到"。
+        self.link_reader = link_reader
+        #: 最近一次消息里链接的结构化状态（只供诊断，不外发）
+        self.last_link_items: list[dict[str, Any]] = []
+        self.delivery = delivery
+        self._strict_receipts = bool(getattr(delivery, "requires_receipt", False))
+        self.d2_enabled = d2_enabled and baseline is None
+        self.group_context = group_context if self.d2_enabled else None
+        self._delivery = delivery_for_transport(transport, self._log)
+        self._generations: dict[str, Generation] = {}
+        self._generation_counter = 0
+        self._active_delivery = False
+        self._attempted_turns: deque[str] = deque(maxlen=512)
         self.received = 0
         self.accepted = 0
         self.deduped = 0
@@ -281,9 +327,16 @@ class OneBotGateway:
             except (asyncio.CancelledError, Exception):  # noqa: BLE001 - shutdown path
                 pass
             self._outbound_worker = None
-        for task in list(self._in_flight):
+        remaining = list(self._in_flight)
+        for task in remaining:
             task.cancel()
+        if remaining:
+            await asyncio.gather(*remaining, return_exceptions=True)
         self._in_flight.clear()
+        for generation in self._generations.values():
+            generation.closed = True
+        self._generations.clear()
+        self._outbound.clear()
         await self.transport.stop()
         self._log.info("[OneBot] gateway stopped (was %s, drained=%s)", was.value, drained)
 
@@ -349,12 +402,44 @@ class OneBotGateway:
         """Entry point from the transport: raw dict or normalized event."""
         if self.state is ConnectionState.stopped:
             return {"accepted": False, "reason": "stopped"}
+        if self._recovery_ready is not None and not await self._recovery_ready():
+            return {"accepted": False, "reason": "receipt_recovery_quarantined"}
         self.received += 1
+        if self.baseline is not None:
+            # V35-01 §3.1: the transport filters first, but this entry point is
+            # callable on its own. Refuse here — before scope, dedupe, lane or
+            # any model call — and never trust a pre-normalized event that has
+            # no protocol-level provenance to verify.
+            reason = self._baseline_rejection(payload)
+            if reason:
+                self.dropped += 1
+                self._trace(ET.EXTERNAL_TRANSPORT_DROPPED, {}, reason=reason)
+                return {"accepted": False, "reason": reason}
+        scope = self._transport_scope(payload)
+        if scope is None:
+            self.dropped += 1
+            kind = (
+                payload.get("message_type")
+                if isinstance(payload, dict)
+                else getattr(payload, "message_type", None)
+            )
+            reason = "invalid_scope" if kind in ("private", "group") else "malformed"
+            self._trace(ET.EXTERNAL_TRANSPORT_DROPPED, {}, reason=reason)
+            return {"accepted": False, "reason": reason}
         event = self._normalize(payload)
         if event is None:
             self.dropped += 1
             self._trace(ET.EXTERNAL_TRANSPORT_DROPPED, {}, reason="malformed")  # §92
             return {"accepted": False, "reason": "malformed"}
+        if self.baseline is not None and not self.baseline.admits_normalized(event):
+            # Normalized evidence must agree with the whitelist too: a payload
+            # that parsed but lost its identity/text shape is refused here,
+            # before dedupe, lane accounting and any model call.
+            self.dropped += 1
+            self._trace(
+                ET.EXTERNAL_TRANSPORT_DROPPED, self._ids(event), reason="baseline_denied_normalized"
+            )
+            return {"accepted": False, "reason": "baseline_denied_normalized"}
         self._trace(
             ET.EXTERNAL_TRANSPORT_RECEIVED,
             {
@@ -375,6 +460,32 @@ class OneBotGateway:
             reason = "self_message" if event.user_id == event.self_id else "unknown_self_id"
             self._trace(ET.EXTERNAL_TRANSPORT_DROPPED, self._ids(event), reason=reason)
             return {"accepted": False, "reason": reason}
+        inbound = None
+        if self.delivery is not None or self.group_context is not None:
+            try:
+                inbound = InboundEvent.from_qq(
+                    scope,
+                    account=event.self_id,
+                    message_id=event.message_id,
+                    text=event.plain_text,
+                    timestamp=event.raw_time or event.ingest_time,
+                    display_name=event.display_name,
+                    mentioned=event.mentioned_self,
+                    reply_to_bot=event.reply_to_bot,
+                    segments=event.segments,
+                )
+            except ValueError:
+                if self.d2_enabled or self._strict_receipts:
+                    return {"accepted": False, "reason": "invalid_scope"}
+            if self.delivery is not None and inbound is not None:
+                blocked = await self.delivery.replay_block(inbound.delivery_key)
+                if blocked:
+                    if blocked == "durable_duplicate":
+                        self.deduped += 1
+                        self._trace(ET.EXTERNAL_TRANSPORT_DEDUPED, {}, reason=blocked)
+                    else:
+                        self._trace(ET.EXTERNAL_TRANSPORT_DROPPED, {}, reason=blocked)
+                    return {"accepted": False, "reason": blocked}
         key = f"{event.self_id}:{event.transport_event_id}"
         if self.dedupe.remember(key, now=float(self._clock())):  # §16 dedupe scope
             self.deduped += 1
@@ -382,7 +493,11 @@ class OneBotGateway:
             return {"accepted": False, "reason": "duplicate"}
 
         lane = self._lane_for(event.lane_id)
-        degraded = lane.submit(_LaneItem(event=event))
+        degraded = lane.submit(
+            _LaneItem(
+                event=event, inbound=inbound if self.d2_enabled or self._strict_receipts else None
+            )
+        )
         if degraded is not None:
             # §30/§31 (Phase 13.1): the overflow loses its *reply*, never its
             # fact and never its lane position — it stays ordered and is
@@ -394,6 +509,22 @@ class OneBotGateway:
         self.accepted += 1
         self.last_event_at = float(self._clock())
         return {"accepted": True, "lane": lane.key, "transport_event_id": event.transport_event_id}
+
+    @staticmethod
+    def _transport_scope(payload: Any) -> ContinuityScope | None:
+        return ContinuityScope.from_event(payload)
+
+    def _baseline_rejection(self, payload: Any) -> str:
+        """One reason string when the profile must refuse this payload, else ''."""
+        if isinstance(payload, NormalizedMessageEvent):
+            # A constructed event carries no verifiable source: refuse instead of
+            # letting it through and relying on the outbound check afterwards.
+            return "baseline_requires_raw_provenance"
+        typed_raw = getattr(payload, "raw_event", None) if hasattr(payload, "message") else None
+        if hasattr(payload, "message") and (not isinstance(typed_raw, dict) or not typed_raw):
+            # A typed event without its raw payload cannot be verified either.
+            return "baseline_requires_raw_provenance"
+        return "" if self.baseline.admits(payload) else "baseline_denied"
 
     def _normalize(self, payload: Any) -> NormalizedMessageEvent | None:
         self_ids = tuple(str(item) for item in (getattr(self.config, "self_ids", []) or []))
@@ -441,23 +572,75 @@ class OneBotGateway:
         it simply never reaches the conversation runtime.
         """
         event = item.event
+        if self.baseline is not None:
+            # V35-01 §3.2 passive text profile: the message is *not* ingested as
+            # a world event and the world is never woken — no life action, no
+            # settlement, no media. The reply still uses the original
+            # conversation/commit/MessageDelivery chain. An overflow item that
+            # already traded its reply away stays silent.
+            if not self.baseline.admits_normalized(event):
+                # Defence in depth: never let a queued item reach the model.
+                self.dropped += 1
+                self._trace(ET.EXTERNAL_TRANSPORT_DROPPED, {}, reason="baseline_denied_normalized")
+                return
+            if not item.respond:
+                return
+            await self._respond(event, self._profile_world_event(event), "reply")
+            return
         world_event = self._world_event(event)
-        await self.runtime.submit_external(world_event)
-        results = await self.runtime.wakeup()
+        if item.inbound is not None:
+            result = await self.runtime.ingest_external(world_event)
+            if result is None:
+                self._trace(ET.EXTERNAL_TRANSPORT_DROPPED, {}, reason="external_event_unverified")
+                return
+        else:
+            await self.runtime.submit_external(world_event)
+            results = await self.runtime.wakeup()
+            result = next(
+                (row for row in results if row.get("event_id") == world_event.event_id), {}
+            )
+        influence = str(result.get("influence", ""))
+        cursor = None
+        if (
+            self.group_context is not None
+            and item.inbound is not None
+            and event.is_group
+            and influence
+            and influence != "reject"
+        ):
+            cursor = self.group_context.observe(item.inbound, event.ingest_time)
         if not item.respond:
             return  # the fact happened; the reply was traded away (§3)
-        influence = next(
-            (
-                str(result.get("influence", ""))
-                for result in results
-                if result.get("event_id") == world_event.event_id
-            ),
-            "",
-        )
+        if item.inbound is not None and item.inbound.delivery_key is None:
+            self._trace(ET.OUTBOUND_RESPONSE_FAILED, {}, reason="unstable_transport_id")
+            return
         ceiling = self._mode_ceiling(event, influence)
         if ceiling == "silent":
             return
-        await self._respond(event, world_event, ceiling)
+        await self._respond(event, world_event, ceiling, inbound=item.inbound, cursor=cursor)
+
+    def _profile_world_event(self, event: NormalizedMessageEvent) -> Any:
+        """Profile-only description of one message; never queued into the world.
+
+        Pure construction from protocol fields: it reads no sandbox person,
+        writes nothing and is only used for deterministic ids/context, so the
+        profile cannot create or settle a world fact through ``submit_external``.
+        """
+        from app.sandbox.external_adapters import adapt_qq_message
+
+        return adapt_qq_message(
+            message_id=event.message_id or event.transport_event_id,
+            actor_id=event.user_id,
+            text=event.plain_text,
+            display_name=event.display_name,
+            is_group=event.is_group,
+            group_id=event.group_id,
+            mentioned=event.mentioned_self,
+            reply_to_bot=event.reply_to_bot,
+            is_core_actor=False,
+            social_space_id=event.social_space_id,
+            timestamp=event.raw_time or event.ingest_time,
+        )
 
     def _world_event(self, event: NormalizedMessageEvent) -> Any:
         """§9/§10: the only shape the sandbox sees; identity stays a handle here."""
@@ -502,41 +685,160 @@ class OneBotGateway:
             return "reply"
         return "silent"
 
-    async def _respond(self, event: NormalizedMessageEvent, world_event: Any, ceiling: str) -> None:
-        response = await self.runtime.conversation_turn(
-            message=event.plain_text,
-            actor_id=event.user_id,
-            source="qq",
-            social_space_id=event.social_space_id,
-            group_id=event.group_id,
-            event_id=world_event.event_id,
-            correlation_id=world_event.correlation_id,
-            mode_ceiling=ceiling,
+    async def _link_context(self, text: str) -> str:
+        """他这条 QQ 消息里的链接 → 喂提示的资料段。
+
+        与软件内第一方私聊**同一个读取器**（``app/media/link_reader.py``）：
+        默认关闭、允许名单为空即拒、正文作为不可信资料与他的原话分开。
+        任何异常都只算这次没读到——打不开的链接不该让这条消息回不了。
+
+        诊断属性 ``last_link_items`` 只留白名单里的三个字段（审计 2026-12-12 的中风险）：
+        网址、标题、正文和原始明细都**不进内存**——地址里可能带私人查询参数，
+        标题是外站可控的内容，留着等于给自己攒一份不该有的副本。每一轮先清空，
+        所以「无链接 / 无读取器 / 异常」三种情况都不会残留上一轮的记录。
+        """
+        # 先清空：这一轮没有结果时，上一轮的记录不该还挂在这里
+        self.last_link_items = []
+        reader = self.link_reader
+        if reader is None:
+            return ""
+        try:
+            context, items = await reader.describe(text)
+        except Exception as exc:  # noqa: BLE001 - 链接读取永不影响这一轮回复
+            # 只记固定事件 + 异常类型：异常原文与堆栈都可能带网址和查询参数，
+            # 落盘即泄（审计 2026-12-12 的低风险）。这里不写 str(exc)、不带 exc_info。
+            self._log.warning("[OneBot] link read failed type=%s", type(exc).__name__)
+            self.last_link_items = []
+            return ""
+        diagnosis = [
+            {key: str(item.get(key) or "") for key in _DIAG_LINK_FIELDS}
+            for item in (items or [])
+            if isinstance(item, dict)
+        ]
+        self.last_link_items = diagnosis
+        if diagnosis:
+            # 只打白名单字段；日志里不再出现地址与标题
+            self._log.debug("[OneBot] link diagnosis=%s", diagnosis)
+        return context
+
+    async def _respond(
+        self,
+        event: NormalizedMessageEvent,
+        world_event: Any,
+        ceiling: str,
+        *,
+        inbound: InboundEvent | None = None,
+        cursor: int | None = None,
+    ) -> None:
+        scope = inbound.scope if inbound is not None else self._transport_scope(event)
+        if scope is None:
+            return
+        self._generation_counter += 1
+        generation = Generation(
+            self._generation_counter,
+            ChatTurn(
+                turn_id=f"gateway_{self._generation_counter}",
+                session_id=scope.session_id,
+                user_id=scope.user_id,
+                group_id=scope.group_id,
+            ),
         )
-        committed = self.runtime.commit_conversation_response(response)  # §43: before queueing
-        if committed.mode == "silent" or not committed.text:
-            return  # §41: silence never touches the network
-        self.responses += 1
-        item = OutboundItem(
-            turn_id=committed.turn_id,
-            text=committed.text,
-            mode=committed.mode,
-            message_type="group" if event.is_group else "private",
-            user_id=event.user_id,
-            group_id=event.group_id,
-        )
-        self._outbound.append(item)
-        self._outbound_wakeup.set()
-        self._trace(
-            ET.OUTBOUND_RESPONSE_QUEUED,
-            {
-                "turn_id": item.turn_id,
-                "response_mode": item.mode,
-                "message_type": item.message_type,
-                "transport_event_id": event.transport_event_id,
-            },
-            target=item.user_id,
-        )
+        if inbound is not None:
+            generation.turn.meta["_d2_inbound"] = inbound
+            generation.turn.meta["_d2_cursor"] = cursor
+        previous = self._generations.get(scope.session_id)
+        if previous is not None:
+            previous.stale = True
+        self._generations[scope.session_id] = generation
+        queued = False
+        try:
+            shared = None
+            if self.context_service is not None:
+                shared = await self.context_service.snapshot(scope, event.plain_text)
+                if (
+                    self.group_context is not None
+                    and inbound is not None
+                    and cursor is not None
+                    and isinstance(shared, SharedQQContext)
+                    and shared.matches(scope)
+                ):
+                    rows = self.group_context.assemble(
+                        inbound, before=cursor, exclude={inbound.message_id}
+                    )
+                    shared = replace(shared, history=tuple(row.as_chat_message() for row in rows))
+                    self._log.info(
+                        "[D2] stage=context reason=same_room_discussion count=%d", len(rows)
+                    )
+                generation.turn.meta["user_history_status"] = "UNKNOWN"
+                saved = await self.context_service.admit(scope, event.plain_text)
+                generation.turn.meta["user_history_status"] = (
+                    "UNKNOWN" if saved is False else "DISABLED" if saved is None else "CONFIRMED"
+                )
+            # V35-02: the stranger ceiling comes from the same shared context the
+            # sampler reads, and it can only *lower* what the policy already allowed.
+            stranger_ceiling = str(getattr(shared, "mode_ceiling", "") or "")
+            if stranger_ceiling:
+                from app.sandbox.conversation import MODE_RANK
+
+                if MODE_RANK.get(stranger_ceiling, 0) < MODE_RANK.get(str(ceiling), 0):
+                    ceiling = stranger_ceiling
+            response = await self.runtime.conversation_turn(
+                message=event.plain_text,
+                actor_id=event.user_id,
+                source="qq",
+                social_space_id=event.social_space_id,
+                group_id=event.group_id,
+                event_id=world_event.event_id,
+                correlation_id=world_event.correlation_id,
+                mode_ceiling=ceiling,
+                request_scope=scope,
+                shared_context=shared,
+                media_context=await self._link_context(event.plain_text),
+            )
+            if not generation.is_current():
+                return
+            culture_guard = getattr(shared, "culture_guard", None)
+            role = getattr(shared, "role_snapshot", None)
+            if role is not None and role.culture:
+                if culture_guard is None:
+                    return
+                async with culture_guard() as allowed:
+                    if not allowed or not generation.is_current():
+                        return
+            committed = self.runtime.commit_conversation_response(response)
+            if committed.mode == "silent" or not committed.text:
+                return
+            self.responses += 1
+            item = OutboundItem(
+                turn_id=committed.turn_id,
+                text=committed.text,
+                mode=committed.mode,
+                message_type="group" if event.is_group else "private",
+                user_id=event.user_id,
+                group_id=event.group_id,
+                scope=scope,
+                generation=generation,
+                response=committed,
+                culture_guard=culture_guard,
+            )
+            self._outbound.append(item)
+            queued = True
+            self._outbound_wakeup.set()
+            self._trace(
+                ET.OUTBOUND_RESPONSE_QUEUED,
+                {
+                    "turn_id": item.turn_id,
+                    "response_mode": item.mode,
+                    "message_type": item.message_type,
+                    "transport_event_id": event.transport_event_id,
+                },
+                target=item.user_id,
+            )
+        finally:
+            if not queued:
+                generation.closed = True
+                if self._generations.get(scope.session_id) is generation:
+                    self._generations.pop(scope.session_id, None)
 
     # -------------------------------------------------------------- outbound
 
@@ -573,8 +875,10 @@ class OneBotGateway:
         return len(self._outbound)
 
     def busy(self) -> bool:
-        return any(lane.busy or lane.pending for lane in self._lanes.values()) or bool(
-            self._in_flight
+        return (
+            any(lane.busy or lane.pending for lane in self._lanes.values())
+            or bool(self._in_flight)
+            or self._active_delivery
         )
 
     async def drain(self, *, timeout: float = 5.0, idle_rounds: int = 3) -> bool:
@@ -603,56 +907,130 @@ class OneBotGateway:
                 await self._outbound_wakeup.wait()
                 continue
             item = self._outbound.popleft()
-            await self._deliver(item)
+            try:
+                await self._deliver(item)
+            except asyncio.CancelledError:
+                # _deliver has already preserved receipts and closed its generation.
+                # Only Gateway.stop owns worker shutdown; a cancelled send is not it.
+                if self.state is ConnectionState.stopped:
+                    raise
+                task = asyncio.current_task()
+                if task is not None and task.cancelling():
+                    task.uncancel()
+                continue
 
     async def _deliver(self, item: OutboundItem) -> None:
-        """§45-§48: resend *this* response only, bounded, once per turn."""
-        if item.turn_id in self._sent_turns:
-            return  # §48: a delivered turn is never sent twice
-        retries = int(getattr(self.config, "outbound_max_retries", 3))
-        payload: dict[str, Any] = {
-            "message_type": item.message_type,
-            "message": [{"type": "text", "data": {"text": item.text}}],
-        }
-        if item.message_type == "group":
-            payload["group_id"] = item.group_id
-        else:
-            payload["user_id"] = item.user_id
-        for attempt in range(1, retries + 2):
-            item.attempts = attempt
+        if item.turn_id in self._attempted_turns:
+            return  # UNKNOWN is not permission to replay an attempted response
+        self._attempted_turns.append(item.turn_id)
+        self._active_delivery = True
+        generation = item.generation
+        inbound = generation.turn.meta.get("_d2_inbound") if generation is not None else None
+        cancelled = None
+
+        def current() -> bool:
+            if generation is not None and not generation.is_current():
+                return False
+            if inbound is not None and str(self.transport.self_id) != inbound.account:
+                return False
+            if item.response is not None:
+                fresh = self.runtime.commit_conversation_response(item.response)
+                if fresh.mode == "silent" or not fresh.text:
+                    if generation is not None:
+                        generation.stale = True
+                    return False
+            return True
+
+        async def send():
+            return await self._delivery.deliver_result(
+                DeliveryTarget(group_id=int(item.group_id))
+                if item.message_type == "group"
+                else DeliveryTarget(user_id=int(item.user_id)),
+                ResponsePlan(chunks=[item.text]),
+                is_current=current,
+                delivery_guard=item.culture_guard,
+            )
+
+        try:
+            item.attempts = 1
             try:
-                await self.transport.send(payload)
-            except Exception as exc:  # noqa: BLE001 - one item failing is not fatal (§62)
-                self._log.warning("[OneBot] send failed (attempt %d): %s", attempt, exc)
+                if self.delivery is not None and (
+                    (self.d2_enabled and inbound is not None) or self._strict_receipts
+                ):
+                    key = inbound.delivery_key if inbound is not None else None
+                    result = await self.delivery.send(
+                        [key] if key else [], send, is_current=current
+                    )
+                else:
+                    result = await send()
+            except DeliveryCancelled as exc:
+                result, cancelled = exc.result, exc
+            item.trace = result.as_summary()
+            if generation is not None:
+                item.trace["user_history_status"] = generation.turn.meta.get(
+                    "user_history_status", "NOT_CONFIGURED"
+                )
+            item.delivered = result.complete
+            if generation is not None:
+                generation.delivered = result.complete
+                generation.closed = True
+            if result.any_confirmed:
+                cursor = generation.turn.meta.get("_d2_cursor") if generation is not None else None
+                if self.group_context is not None and inbound is not None and cursor is not None:
+                    self.group_context.confirmed(cursor, inbound, result.items, self._clock())
+                self.sent += 1
+                self._sent_turns.append(item.turn_id)
+                if (
+                    self.context_service is not None
+                    and item.scope is not None
+                    and not item.history_attempted
+                ):
+                    item.history_attempted = True
+                    item.trace["history_status"] = "UNKNOWN"
+                    try:
+                        saved = await self.context_service.commit(item.scope, result)
+                        item.trace["history_status"] = (
+                            "UNKNOWN"
+                            if saved is False
+                            else "DISABLED"
+                            if saved is None
+                            else "CONFIRMED"
+                        )
+                    except Exception:  # noqa: BLE001 - never resend a physically ACKed reply
+                        self._log.exception("[Gateway] confirmed history write UNKNOWN")
+                self._trace(
+                    ET.OUTBOUND_RESPONSE_SENT,
+                    {
+                        "turn_id": item.turn_id,
+                        "delivery_status": result.status,
+                        "attempts": 1,
+                        "response_mode": item.mode,
+                    },
+                    target=item.user_id,
+                )
+            if not result.complete:
+                self.failed += 1
                 self._trace(
                     ET.OUTBOUND_RESPONSE_FAILED,
                     {
                         "turn_id": item.turn_id,
-                        "delivery_status": "retry" if attempt <= retries else "failed",
-                        "attempts": attempt,
+                        "delivery_status": result.status,
+                        "delivery_reason": result.reason,
+                        "attempts": 1,
                     },
                     target=item.user_id,
                 )
-                if attempt <= retries:
-                    await asyncio.sleep(self._retry_delay)
-                    continue
-                self.failed += 1
-                item.trace = {"delivery_status": "failed", "attempts": attempt}
-                return
-            self.sent += 1
-            item.delivered = True
-            self._sent_turns.append(item.turn_id)
-            self._trace(
-                ET.OUTBOUND_RESPONSE_SENT,
-                {
-                    "turn_id": item.turn_id,
-                    "delivery_status": "sent",
-                    "attempts": attempt,
-                    "response_mode": item.mode,
-                },
-                target=item.user_id,
-            )
-            return
+            if cancelled is not None:
+                raise cancelled
+        finally:
+            if generation is not None:
+                generation.closed = True
+                if (
+                    item.scope is not None
+                    and self._generations.get(item.scope.session_id) is generation
+                ):
+                    self._generations.pop(item.scope.session_id, None)
+            self._active_delivery = False
 
     # ------------------------------------------------------------- plumbing
 

@@ -30,8 +30,21 @@ _HEADER = (
 
 def format_memories(memories: list[Memory], *, max_per_section: int = 6) -> str:
     """Render memories as a structured, clearly-labelled reference block."""
+    text, _ = format_memories_with_ids(memories, max_per_section=max_per_section)
+    return text
+
+
+def format_memories_with_ids(
+    memories: list[Memory], *, max_per_section: int = 6
+) -> tuple[str, list[int]]:
+    """Same rendering, plus **the ids of the rows that actually made it in**.
+
+    存在的理由（C.3 injected_items）：要在"真正拼提示词的那一刻"记录注入了哪些条目。
+    把 id 收集放在渲染函数**内部**，返回的列表天然等于实际渲染出来的那些，
+    不会出现"另算一份"导致的第二真值（尤其是 ``max_per_section`` 截断时）。
+    """
     if not memories:
-        return ""
+        return "", []
     grouped: dict[str, list[Memory]] = {title: [] for title, _ in _SECTIONS}
     grouped["其他已知信息"] = []
     for memory in memories:
@@ -45,6 +58,7 @@ def format_memories(memories: list[Memory], *, max_per_section: int = 6) -> str:
             grouped["其他已知信息"].append(memory)
 
     lines = [_HEADER]
+    used: list[int] = []
     for title, _ in _SECTIONS:
         items = grouped.get(title) or []
         if not items:
@@ -58,4 +72,5 @@ def format_memories(memories: list[Memory], *, max_per_section: int = 6) -> str:
 
                 prefix = _time.strftime("[%m-%d] ", _time.localtime(memory.event_at))
             lines.append(f"- {prefix}{memory.display_text}")
-    return "\n".join(lines)
+            used.append(int(memory.id))
+    return "\n".join(lines), used

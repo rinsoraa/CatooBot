@@ -126,7 +126,11 @@ class TestBasicConversation:
                     source="test",
                     timestamp=clock.now,
                     significance=InteractionSignificance.meaningful,
-                    metadata={"time_hint": "今晚一起打游戏", "target_activity": "gaming"},
+                    metadata={
+                        "time_hint": "今晚一起打游戏",
+                        "target_activity": "gaming",
+                        "audience": {"kind": "private", "user_id": "9602"},
+                    },
                 )
             )
             await shared_session(runtime, "9603", instance_id="act_b")
@@ -361,7 +365,11 @@ class TestReadOnly:
                     source="test",
                     timestamp=clock.now,
                     significance=InteractionSignificance.meaningful,
-                    metadata={"time_hint": "今晚一起打游戏", "target_activity": "gaming"},
+                    metadata={
+                        "time_hint": "今晚一起打游戏",
+                        "target_activity": "gaming",
+                        "audience": {"kind": "private", "user_id": "9602"},
+                    },
                 )
             )
             await shared_session(runtime, "9613", instance_id="act_ro")
@@ -829,37 +837,46 @@ class TestStrictProposalProtocol:
             await db.close()
 
     async def test_non_finite_confidence_is_invalid(self, tmp_path) -> None:  # type: ignore[no-untyped-def]
-        """§17: NaN / Infinity are not probabilities — the proposal is refused."""
-        db = await make_db(tmp_path)
-        clock = Clock()
-        engine, _provider = make_engine(
+        """§17: NaN / Infinity are not probabilities — the proposal is refused.
+
+        One engine per sample: with the §55 format-repair turn a failing answer
+        costs *two* provider calls, so a shared two-item script would silently
+        feed the wrong sample to the second turn and the assertion would pass
+        for the wrong reason (Life review §6.17, point 2).
+        """
+        for index, raw in enumerate(
             [
                 '{"mode": "reply", "text": "在的。", "confidence": NaN}',
                 '{"mode": "reply", "text": "在的。", "confidence": Infinity}',
             ]
-        )
-        runtime = await make_sandbox(db=db, clock=clock, engine=engine)
-        try:
-            for qq in ("9710", "9711"):
-                response = await turn(runtime, message="在吗", actor_id=qq)
+        ):
+            db = await make_db(tmp_path / f"nonfinite_{index}")
+            clock = Clock()
+            engine, provider = make_engine([raw])
+            runtime = await make_sandbox(db=db, clock=clock, engine=engine)
+            try:
+                response = await turn(runtime, message="在吗", actor_id=f"971{index}")
                 assert response.mode == "silent"
                 assert response.source == "fallback"
                 assert response.reason == "llm_unavailable_or_invalid"
-            assert runtime.events.last(ET.CONVERSATION_RESPONSE_PROPOSED) is None
-        finally:
-            await runtime.shutdown()
-            await db.close()
+                # the original answer and the one repair turn — exactly two
+                assert provider.call_count() == 2
+                assert runtime.events.last(ET.CONVERSATION_RESPONSE_PROPOSED) is None
+            finally:
+                await runtime.shutdown()
+                await db.close()
 
     async def test_a_non_object_top_level_is_invalid(self, tmp_path) -> None:  # type: ignore[no-untyped-def]
-        """§16: a bare list or string is not a proposal."""
-        db = await make_db(tmp_path)
-        clock = Clock()
-        engine, _provider = make_engine(['["reply"]', '"reply"'])
-        runtime = await make_sandbox(db=db, clock=clock, engine=engine)
-        try:
-            for qq in ("9712", "9713"):
-                response = await turn(runtime, message="在吗", actor_id=qq)
+        """§16: a bare list or string is not a proposal (one engine per sample)."""
+        for index, raw in enumerate(['["reply"]', '"reply"']):
+            db = await make_db(tmp_path / f"non_object_{index}")
+            clock = Clock()
+            engine, provider = make_engine([raw])
+            runtime = await make_sandbox(db=db, clock=clock, engine=engine)
+            try:
+                response = await turn(runtime, message="在吗", actor_id=f"971{index + 2}")
                 assert response.mode == "silent" and response.source == "fallback"
-        finally:
-            await runtime.shutdown()
-            await db.close()
+                assert provider.call_count() == 2  # original + one repair turn
+            finally:
+                await runtime.shutdown()
+                await db.close()

@@ -13,10 +13,11 @@ v1.1 / v1.2 / v2.0）。"""
 
 from __future__ import annotations
 
+import copy
 import logging
 import shutil
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from dotenv import load_dotenv
@@ -39,27 +40,54 @@ def project_path(value: str | Path) -> Path:
     return path if path.is_absolute() else PROJECT_ROOT / path
 
 
-# Environment variable -> (section, field) overrides for sensitive/deploy values.
-_ENV_OVERRIDES: dict[str, tuple[str, str]] = {
-    "CATOOBOT_ONEBOT_ACCESS_TOKEN": ("onebot", "access_token"),
-    "CATOOBOT_ONEBOT_HOST": ("onebot", "host"),
-    "CATOOBOT_ONEBOT_PORT": ("onebot", "port"),
-    "CATOOBOT_ONEBOT_PATH": ("onebot", "path"),
-    "CATOOBOT_BOT_NAME": ("bot", "name"),
-    "CATOOBOT_BOT_DEBUG": ("bot", "debug"),
-    "CATOOBOT_LOG_LEVEL": ("logging", "level"),
-    "CATOOBOT_LOG_COLOR": ("logging", "color"),
-    "CATOOBOT_LOG_NARRATE": ("logging", "narrate"),
-    "CATOOBOT_DATABASE_URL": ("database", "url"),
+# Environment variable -> (section, field, kind) overrides for sensitive/deploy values.
+#
+# ``kind`` 是**该字段本身的类型**，不是从取值猜的：``str`` 原样保留、``int`` 才转整数、
+# ``bool`` 才转布尔。只有按字段类型转换，注入的值才不会变形（见 ``_coerce`` 的 F4 说明）。
+_ENV_OVERRIDES: dict[str, tuple[str, str, str]] = {
+    "CATOOBOT_ONEBOT_ACCESS_TOKEN": ("onebot", "access_token", "str"),
+    "CATOOBOT_ONEBOT_HOST": ("onebot", "host", "str"),
+    "CATOOBOT_ONEBOT_PORT": ("onebot", "port", "int"),
+    "CATOOBOT_ONEBOT_PATH": ("onebot", "path", "str"),
+    # 桌面壳启动 Core 前会显式注入这两个开关（壳判定什么、Core 就生效什么）。
+    "CATOOBOT_ONEBOT_ENABLED": ("onebot", "enabled", "bool"),
+    "CATOOBOT_WEB_ENABLED": ("web", "enabled", "bool"),
+    "CATOOBOT_BOT_NAME": ("bot", "name", "str"),
+    "CATOOBOT_BOT_DEBUG": ("bot", "debug", "bool"),
+    "CATOOBOT_LOG_LEVEL": ("logging", "level", "str"),
+    "CATOOBOT_LOG_COLOR": ("logging", "color", "bool"),
+    "CATOOBOT_LOG_NARRATE": ("logging", "narrate", "bool"),
+    "CATOOBOT_DATABASE_URL": ("database", "url", "str"),
 }
 
-_TRUTHY = {"1", "true", "yes", "on"}
+_TRUTHY = {"1", "true", "yes", "on", "y"}
+_FALSY = {"0", "false", "no", "off", "n"}
 
 
 class BotConfig(BaseModel):
     name: str = "CatooBot"
     debug: bool = True
     command_prefix: str = "/"
+
+
+class TextBaselineConfig(BaseModel):
+    """Explicit passive text-only preentry profile; never enabled by default."""
+
+    model_config = {"extra": "forbid"}
+    enabled: bool = Field(default=False, strict=True)
+    audience_user_id: str = Field(default="", strict=True)
+    #: Optional single group where the *same* audience may talk to the profile.
+    #: Empty means every group message is refused (the engine stays off anyway).
+    audience_group_id: str = Field(default="", strict=True)
+
+    @field_validator("audience_user_id", "audience_group_id")
+    @classmethod
+    def _canonical_audience(cls, value: str) -> str:
+        from app.integrations.onebot.baseline import canonical_id
+
+        if value:
+            canonical_id(value)
+        return value
 
 
 class OneBotConfig(BaseModel):
@@ -73,6 +101,7 @@ class OneBotConfig(BaseModel):
     # ---------- Phase 13: real external gateway (transport → sandbox) ----------
     #: 是否启用真实外部网关（默认关，避免影响既有启动路径）
     gateway_enabled: bool = False
+    text_baseline: TextBaselineConfig = Field(default_factory=TextBaselineConfig)
     #: 本 runtime 服务的 bot 账号（self_id）；未列出的账号事件一律丢弃（§54/§56）
     self_ids: list[str] = Field(default_factory=list)
     #: 入站去重：TTL（秒）与容量上限（有界内存，§17）
@@ -206,6 +235,7 @@ class AIModelConfig(BaseModel):
 
 class AIConfig(BaseModel):
     enabled: bool = False
+    model_registry_path: str | None = Field(default=None, min_length=1)
     system_prompt: str = "你是 CatooBot，一个运行在 QQ 上的 AI 助手。使用自然、友好的中文回答。"
     default_temperature: float = Field(default=0.8, ge=0, le=2)
     timeout: float = Field(default=60.0, gt=0)
@@ -530,6 +560,34 @@ class ToolPermissionsConfig(BaseModel):
     default_enabled: bool = True
 
 
+class PluginsConfig(BaseModel):
+    """Plugin management state (V35-08 片 1).
+
+    Only the *disabled* list is persisted: a plugin is installed when its
+    directory exists, enabled unless it is listed here. Keeping the default
+    empty means an existing install behaves exactly as before (both bundled
+    plugins load).
+    """
+
+    #: manifest ids the operator switched off (``plugins.disabled`` in overrides)
+    disabled: list[str] = Field(default_factory=list)
+
+    #: Import budgets (V35-08 片 1b §3.1): a zip bomb must be refused after the
+    #: copy is limited, not after it fills the disk.
+    import_max_bytes: int = 32 * 1024 * 1024
+    import_max_file_bytes: int = 8 * 1024 * 1024
+    import_max_entries: int = 512
+
+    #: Optional whitelist of roots an import source must live under. Empty means
+    #: "no extra restriction" — the endpoint is already admin-only (§5.1/§14.3).
+    import_allowed_roots: list[str] = Field(default_factory=list)
+
+    #: Where per-plugin data lives (D21). Reported by ``/plugins`` and never
+    #: touched by install/update/rollback/uninstall — injectable so an isolated
+    #: test can prove a marker file survives byte for byte.
+    data_root: str = "data/plugins"
+
+
 class ToolOverrideConfig(BaseModel):
     """Per-tool admin overrides (WebUI edits these; they hot-reload)."""
 
@@ -668,6 +726,38 @@ class MediaConfig(BaseModel):
     recognition_timeout_seconds: float = Field(default=12.0, gt=0)
     # Strict boundary: plain images are never stickers (v1.1 §2.2/§6)
     import_as_sticker: bool = True  # files dropped into sticker_dir ARE stickers
+    # -------------------------------------------------- D30 网络层（默认安全）
+    #: 关掉后任何远端媒体都不下载（理解/收藏全部降级为“拿不到”）。
+    remote_fetch_enabled: bool = True
+    #: 非空 = 只允许这些主机；空 = 不限主机，但私网/环回/链路本地/云元数据永久封。
+    allowed_hosts: list[str] = Field(default_factory=list)
+    #: 是否允许明文 http。默认只允许 https。
+    allow_http: bool = False
+    #: 单次下载体积上限（流式中止，不是读完再比）。
+    max_download_bytes: int = Field(default=8 * 1024 * 1024, ge=1024)
+    #: 单次视频本体下载体积上限（抽帧前，流式中止）。视频比图片大，单独设上限。
+    max_video_download_bytes: int = Field(default=64 * 1024 * 1024, ge=1024)
+    #: content-type 允许前缀（默认只收图片）。
+    allowed_content_types: list[str] = Field(default_factory=lambda: ["image/"])
+    #: 重定向跳数上限（每一跳重新走完整校验）。
+    max_redirects: int = Field(default=3, ge=0, le=5)
+    # -------------------------------------------------- D30 记忆层（默认拒绝）
+    #: 远端媒体是否可以写入持久记忆。默认 False：远端图片只用于本回合理解，不落记忆。
+    remote_media_memory_trusted: bool = False
+    # -------------------------------------------------- 受限网页正文抓取（V12-S10）
+    #: 默认关闭。关着时链接不进任何网络请求，只说"没打开"。
+    link_enabled: bool = False
+    #: 允许抓取的站点（精确主机名，不含协议与路径）。
+    #: **空 = 谁都不许**，不是"允许所有"：没有授权任何站点时，打开开关也访问不到任何页面。
+    link_allowed_hosts: list[str] = Field(default_factory=list)
+    #: 单页体积上限（流式中止）；网页比图片小得多，默认 512 KB。
+    link_max_bytes: int = Field(default=512 * 1024, ge=1024)
+    #: 正文进提示的字符上限（超出截断并标注）。
+    link_max_chars: int = Field(default=2000, ge=100, le=8000)
+    #: 重定向跳数上限；网页比媒体更保守。
+    link_max_redirects: int = Field(default=2, ge=0, le=5)
+    #: 单次抓取超时（秒）。
+    link_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
 
 
 class ConversationDebounceConfig(BaseModel):
@@ -678,10 +768,37 @@ class ConversationDebounceConfig(BaseModel):
     group_message_ms: int = Field(default=1800, ge=0)
 
 
+class RoleStyleSample(BaseModel):
+    id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    scene: Literal["daily", "help", "support"]
+    terms: list[str] = Field(default_factory=list, max_length=8)
+    text: str = Field(min_length=1, max_length=160)
+    length_hint: Literal["short", "normal"] = "normal"
+
+
+class ConversationD2Config(BaseModel):
+    enabled: bool = False
+    private_observe_ms: int = Field(default=900, ge=0, le=10000)
+    private_max_wait_ms: int = Field(default=2500, ge=50, le=15000)
+    address_aliases: list[str] = Field(default_factory=lambda: ["罐头"])
+    interest_topics: dict[str, list[str]] = Field(default_factory=dict)
+    active_seconds: float = Field(default=90, gt=0, le=1800)
+    cooling_seconds: float = Field(default=120, ge=0, le=3600)
+    group_cooldown_seconds: float = Field(default=45, ge=0, le=3600)
+    group_window_seconds: float = Field(default=600, gt=0, le=86400)
+    group_budget: int = Field(default=2, ge=0, le=20)
+    topic_probability: float = Field(default=0.04, ge=0.0, le=1.0)
+    context_limit: int = Field(default=6, ge=0, le=20)
+    delivery_max_receipts: int = Field(default=20000, ge=1, le=100000)
+    role_context_enabled: bool = False
+    style_samples: list[RoleStyleSample] = Field(default_factory=list, max_length=64)
+
+
 class ConversationConfig(BaseModel):
     """Conversation Turn Runtime (v1.2): bursts become one turn, one reply."""
 
     debounce: ConversationDebounceConfig = Field(default_factory=ConversationDebounceConfig)
+    d2: ConversationD2Config = Field(default_factory=ConversationD2Config)
 
 
 class ContinuityConfig(BaseModel):
@@ -730,6 +847,11 @@ class SandboxConfig(BaseModel):
     reset_on_bible_change: bool = True  # re-initialize when the bible changes
     max_events_keep: int = Field(default=500, ge=50)
     snapshot_keep: int = Field(default=48, ge=1, le=500)
+    #: V35-03 D21：最新快照读不出来时，按 id 降序最多回退扫描几条再拒绝启动
+    restore_scan_limit: int = Field(default=5, ge=1, le=200)
+    #: V35-03 D21：显式允许“全部快照不可读时重开新世界”。默认 False（fail-closed），
+    #: 打开等于放弃旧世界，必须由人在维护场景里主动改，不允许自动兜底。
+    reseed_on_unreadable_snapshot: bool = False
     #: QQ 用户号 → 核心朋友（示例好友），影响打断优先级与回复速度
     #: 主动消息（后台消息 ≠ 后台生活）的每日额度
     max_background_messages_per_day: int = Field(default=3, ge=0)
@@ -791,16 +913,134 @@ def explicit_core_friends(
     (``core_names`` comes from the compiled bible).
     """
     mapping: dict[str, str] = {}
-    raw = getattr(config, "core_friend_ids", []) or []
-    if isinstance(raw, dict):
-        mapping.update({str(k): str(v) for k, v in raw.items() if v})
     explicit = getattr(config, "core_friend_identities", None) or {}
     if isinstance(explicit, dict):
         mapping.update({str(k): str(v) for k, v in explicit.items() if v})
+    # 一份名单，不是两份叠加：显式映射非空时它就是「谁是主人」的全部答案，
+    # 旧键里的人不再被补回来。否则「旧键存 A、主人卡用新键存 B」会让 A 和 B
+    # 同时是主人（审计 2026-11-25 高危①）。
+    if mapping:
+        return mapping
+    raw = getattr(config, "core_friend_ids", []) or []
+    if isinstance(raw, dict):
+        mapping.update({str(k): str(v) for k, v in raw.items() if v})
+        return mapping
     names = [str(name) for name in core_names if name]
     if isinstance(raw, (list, tuple)) and len(raw) == 1 and len(names) == 1:
-        mapping.setdefault(str(raw[0]), names[0])
+        mapping[str(raw[0])] = names[0]
     return mapping
+
+
+#: 「谁是主人」的两个配置键。它们是**一份名单**，不是一堆可以逐项累加的设置：
+#: 写其中一个就整节点替换，不做字典递归合并，并且写哪一份就撤掉另一份。
+IDENTITY_BINDING_KEYS: tuple[str, ...] = ("core_friend_identities", "core_friend_ids")
+
+#: 每个身份键的「空节点」形状（清掉旧键时要保持类型合法）。
+_EMPTY_IDENTITY_NODE: dict[str, Any] = {"core_friend_identities": {}, "core_friend_ids": []}
+
+
+def replace_identity_bindings(target: dict[str, Any], payload: dict[str, Any]) -> None:
+    """Make the identity bindings replacement-only, in place.
+
+    ``deep_merge`` is right for ordinary settings, but merging two identity maps
+    entry-by-entry turns 「换主人」 into 「多一个主人」: saving B after A left both
+    QQ ids bound to the same archive person (audit 2026-11-25 高危①). Only these
+    two nodes are replaced; every other key still merges as before.
+
+    Writing one node also empties the other: the two keys are two *spellings* of
+    one list, so keeping the old spelling around is exactly how a replaced owner
+    came back (the parser no longer reads a superseded node, and the disk should
+    not keep it either). Cleared with the empty shape of that key, never left to
+    whatever the previous meaning was.
+    """
+    incoming = payload.get("sandbox") if isinstance(payload, dict) else None
+    if not isinstance(incoming, dict):
+        return
+    written = [key for key in IDENTITY_BINDING_KEYS if key in incoming]
+    if not written:
+        return
+    node = target.setdefault("sandbox", {})
+    if not isinstance(node, dict) or not isinstance(target.get("sandbox"), dict):
+        return
+    for key in written:
+        node[key] = copy.deepcopy(incoming[key])
+    if len(written) == 1:
+        other = next(key for key in IDENTITY_BINDING_KEYS if key not in written)
+        node[other] = copy.deepcopy(_EMPTY_IDENTITY_NODE[other])
+
+
+def effective_core_friends(
+    config: SandboxConfig | None, *, core_names: list[str] | tuple[str, ...] = ()
+) -> dict[str, str]:
+    """The one *validated* QQ→称呼 map every subsystem binds against.
+
+    ``explicit_core_friends`` says what is configured; this says what is
+    actually usable. When the archive declares core friends, an entry naming
+    someone it never declares is dropped here — and startup refuses such a
+    configuration outright (:func:`validate_core_friend_binding`), so the drop
+    only keeps a running process honest if someone hand-edits the file.
+    Without an archive (sandbox off) there is nothing to check against and the
+    configured mapping is taken as-is.
+    """
+    if config is None:
+        return {}
+    mapping = explicit_core_friends(config, core_names=core_names)
+    declared = {str(name).strip() for name in core_names if str(name).strip()}
+    if not declared:
+        return mapping
+    return {qq: name for qq, name in mapping.items() if str(name).strip() in declared}
+
+
+class CoreFriendBindingError(ValueError):
+    """A configured core friend is not declared by the character archive."""
+
+
+def validate_core_friend_binding(
+    config: SandboxConfig, *, bible_core_names: tuple[str, ...] | list[str] = ()
+) -> dict[str, Any]:
+    """V35-02 G3: bind the configured core friends to the archive, fail-closed.
+
+    A configured id mapped to a name the archive never declares would silently
+    promote a stranger to "core friend" — that is an identity-boundary negative,
+    so the process must refuse to start instead of degrading with a warning.
+
+    **没有档案可对照时不判死已有绑定**（审计 2026-11-26 高危）：沙盒关掉时
+    ``core_friend_names`` 自然是空列表，用空名单去校验只会把「已经合法绑定的
+    主人」判成未声明，于是「只关沙盒、保存成功」变成下次启动被拒 —— 用户看到
+    保存成功、重启起不来。沙盒开着、档案声明了名单时，下面的严格校验一字不改。
+
+    Returns ``{"bound": {qq_id: name}, "unbound_archive_names": [...],
+    "verified": bool}``; the second list is observation only (the archive may name
+    a friend who has no QQ id yet), ``verified`` says whether a non-empty archive
+    was available to check the mapping against.
+    """
+    mapping = explicit_core_friends(config, core_names=bible_core_names)
+    declared = {str(name).strip() for name in bible_core_names if str(name).strip()}
+    if not declared:
+        # 沙盒未启用 / 档案没有声明核心好友：没有可对照的名单，绑定原样保留、标记未校验。
+        return {
+            "bound": {str(qq_id): str(name) for qq_id, name in mapping.items()},
+            "unbound_archive_names": [],
+            "verified": False,
+        }
+    unknown = {
+        str(qq_id): str(name)
+        for qq_id, name in mapping.items()
+        if str(name).strip() not in declared
+    }
+    if unknown:
+        # 只说「哪一项、几条」不对，不回显号码或称呼：启动日志不该成为私密信息的落点。
+        raise CoreFriendBindingError(
+            "core friend configuration names "
+            f"{len(unknown)} entr{'y' if len(unknown) == 1 else 'ies'} the character"
+            " bible does not declare — fix sandbox.core_friend_identities"
+            " (values are not logged here)"
+        )
+    return {
+        "bound": {str(qq_id): str(name) for qq_id, name in mapping.items()},
+        "unbound_archive_names": sorted(declared - set(mapping.values())),
+        "verified": True,
+    }
 
 
 class ExpressionConfig(BaseModel):
@@ -1273,16 +1513,46 @@ class AppConfig(BaseModel):
     world: WorldConfig = Field(default_factory=WorldConfig)
     sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
     tools: ToolsConfig = Field(default_factory=ToolsConfig)
+    #: V35-08 片 1：插件启用清单（默认空 = 全部启用，与旧行为一致）
+    plugins: PluginsConfig = Field(default_factory=PluginsConfig)
     agent: AgentConfig = Field(default_factory=AgentConfig)
     expression: ExpressionConfig = Field(default_factory=ExpressionConfig)
 
+    @model_validator(mode="after")
+    def _text_baseline_contract(self) -> AppConfig:
+        from app.integrations.onebot.baseline import validate_text_baseline_config
 
-def _coerce(value: str) -> Any:
-    """Best-effort convert env-var strings into YAML-compatible values."""
+        validate_text_baseline_config(self)
+        return self
+
+
+def _coerce(value: str, kind: str = "auto") -> Any:
+    """Convert an env-var string **by the target field's type**.
+
+    审计 F4：以前这里对所有环境变量都做「像布尔就当布尔、像整数就当整数」的猜测，于是
+    ``CATOOBOT_ONEBOT_ACCESS_TOKEN=true`` 会变成 ``True``、``=0123`` 会变成 ``123`` ——
+    字符串字段拿到 bool/int，要么 pydantic 直接判错让 Core 起不来，要么 Core 与 NapCat 的
+    凭据对不上（反向 WS 401）。现在由 ``_ENV_OVERRIDES`` 写明字段类型：字符串一律原样保留。
+    """
+    text = value
     low = value.strip().lower()
+    if kind == "str":
+        return text
+    if kind == "int":
+        try:
+            return int(value.strip())
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"不是整数：{value!r}") from exc
+    if kind == "bool":
+        if low in _TRUTHY:
+            return True
+        if low in _FALSY:
+            return False
+        raise ValueError(f"不是布尔值：{value!r}（用 true / false）")
+    # kind == "auto"：只为兼容可能的旧调用，保留原来的猜测语义。
     if low in _TRUTHY:
         return True
-    if low in {"0", "false", "no", "off"}:
+    if low in _FALSY:
         return False
     try:
         return int(value)
@@ -1291,13 +1561,17 @@ def _coerce(value: str) -> Any:
 
 
 def _apply_env_overrides(data: dict[str, Any], environ: dict[str, str]) -> dict[str, Any]:
-    for env_name, (section, field) in _ENV_OVERRIDES.items():
+    for env_name, (section, field, kind) in _ENV_OVERRIDES.items():
         raw = environ.get(env_name)
-        if raw is None or raw == "":
+        if raw is None or raw.strip() == "":
             continue
+        try:
+            value = _coerce(raw, kind)
+        except ValueError as exc:
+            raise ValueError(f"{env_name}: {exc}") from exc
         data.setdefault(section, {})
         if isinstance(data[section], dict):
-            data[section][field] = _coerce(raw)
+            data[section][field] = value
     return data
 
 
@@ -1531,6 +1805,8 @@ def load_config(
     overrides = read_overrides(overrides_path)
     if overrides:
         data = deep_merge(data, overrides)
+        # 身份绑定按替换读：config.yaml 里写着 A、overrides 里写着 B，生效的只该是 B。
+        replace_identity_bindings(data, overrides)
 
     import os
 

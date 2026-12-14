@@ -333,24 +333,28 @@ describe('World 页', () => {
     expect(expert.get('[data-test="world-expert-json"]').text()).toContain('"needs_full"')
   })
 
-  it('管理员操作：确认前不发 POST，确认后才按 action 作为 confirm 调用控制接口', async () => {
+  it('管理员操作（D26）：重置常态置灰 + 可读说明，点击不弹确认也不发请求', async () => {
     const { wrapper, calls } = await mountWorld()
 
     expect(calls.filter((call) => call.method === 'POST').length).toBe(0)
 
-    await wrapper.get('[data-test="world-control-reset"]').trigger('click')
-    expect(wrapper.find('[data-test="confirm"]').exists()).toBe(true)
-    expect(wrapper.text()).toContain('重置不可撤销')
+    // 常态置灰：在线重置必然失败，按钮就不该可点（Life §13 选项 ③ 的“常态 = ②”）。
+    const reset = wrapper.get('[data-test="world-control-reset"]')
+    expect(reset.attributes('disabled')).toBeDefined()
+
+    // 置灰必须给出人话原因与正确做法，且**不含裸原因码**。
+    const note = wrapper.get('[data-test="world-control-note-reset"]')
+    expect(note.text()).toContain('停止 Bot')
+    expect(note.text()).toContain('app.maintenance.reset')
+    expect(note.text()).not.toMatch(/[a-z_]+_(required|unresolved)/)
+
+    await reset.trigger('click')
+    expect(wrapper.find('[data-test="confirm"]').exists()).toBe(false)
     expect(calls.filter((call) => call.method === 'POST').length).toBe(0)
 
-    await wrapper.get('[data-test="confirm"]').trigger('click')
-    await flushAll()
-
-    const posts = calls.filter((call) => call.method === 'POST')
-    expect(posts.length).toBe(1)
-    expect(posts[0]?.path).toBe('/api/v1/world/control/reset')
-    expect(posts[0]?.body).toEqual({ confirm: 'reset' })
-    expect(calls.filter((call) => call.path === '/api/v1/world' && call.method === 'GET').length).toBe(2)
+    // 只灰掉“必然失败”的那一个：其它危险操作仍可点（防止过度置灰）。
+    await wrapper.get('[data-test="world-control-reinitialize"]').trigger('click')
+    expect(wrapper.find('[data-test="confirm"]').exists()).toBe(true)
   })
 
   it('暂停操作确认后发送 confirm=pause，取消则不发送', async () => {

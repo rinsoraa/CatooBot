@@ -174,9 +174,30 @@ class MemoryConsolidator:
     async def _consolidate_scope(
         self, scope_key: str, report: ConsolidationReport, *, aggressive: bool
     ) -> None:
+        if scope_key.startswith("character:"):
+            # R-18b：角色 scope 的受众证明是**逐条**的（独自经历 / 与某人的私聊）。
+            # 去重与压缩会新建一条没有证明的摘要，或把"和 A 一起"并进"独自"，
+            # 所以这里整段不碰：角色经历由沙盒记忆库自己的 dedupe/supersede 管。
+            self._log.info(
+                "[Memory.Consolidation] skip character scope %s (per-row audience proof)",
+                scope_key,
+            )
+            return
         cfg = self._config.consolidation
         limit = cfg.max_scan if aggressive else cfg.max_scan
         active = await self._manager.repository.candidates([scope_key], limit=limit)
+        # 本机受保护记忆（origin=first_party）不进整合：合并/压缩会新建不继承归属的
+        # 摘要并归档原行，那条摘要就成了"可被普通受众召回"的副本（审计 G9145）。
+        from app.memory.audience import FIRST_PARTY_ORIGIN
+
+        def _protected(memory) -> bool:
+            provenance = getattr(memory, "provenance", None) or {}
+            return (
+                isinstance(provenance, dict)
+                and str(provenance.get("origin") or "") == FIRST_PARTY_ORIGIN
+            )
+
+        active = [m for m in active if not _protected(m)]
         report.scanned += len(active)
         if not active:
             return

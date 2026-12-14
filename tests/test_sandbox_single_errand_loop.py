@@ -102,7 +102,11 @@ class TestSingleItemErrandLoop:
             assert started[:2] == ["buy_sweets", "return_home"], started
             assert started.count("buy_sweets") == 1
             assert started.count("return_home") == 1
-            moved = [event.target_entity_id for event in runtime.events.of_type(ET.ENTITY_MOVED)]
+            moved = [
+                event.target_entity_id
+                for event in runtime.events.of_type(ET.ENTITY_MOVED)
+                if event.target_entity_id != "entrance"  # V35-04 G8: 出门/进门必经玄关
+            ]
             assert moved[:2] == ["dessert_shop", home], moved
             assert runtime.spaces.is_home(runtime.character.location)
             assert pantry.count("蛋糕") == 3  # 1 + 2，真实写入

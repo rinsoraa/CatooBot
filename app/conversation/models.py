@@ -7,7 +7,9 @@ one classification, one decision, at most one response generation.
 
 from __future__ import annotations
 
+import asyncio
 import time
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
@@ -32,10 +34,93 @@ class TurnStatus(str, Enum):  # noqa: UP042
     pending = "pending"  # queued, waiting for the session worker
     generating = "generating"  # a response generation is in flight
     delivered = "delivered"
+    partial = "partial"
+    unknown = "unknown"
     silent = "silent"  # decision said don't respond (reason kept)
     stale = "stale"  # superseded before/while sending
     cancelled = "cancelled"
     error = "error"
+
+
+@dataclass(frozen=True)
+class ConfirmedDelivery:
+    """One physical send acknowledged by the sender, never a generated plan."""
+
+    kind: str
+    text: str = ""
+    message_id: int | None = None
+    attachment: Any = None
+    step_index: int = 0
+
+
+@dataclass(frozen=True)
+class DeliveryResult:
+    status: str = "not_sent"
+    items: tuple[ConfirmedDelivery, ...] = ()
+    reason: str = ""
+    uncertain: bool = False
+
+    @property
+    def confirmed_texts(self) -> tuple[str, ...]:
+        groups: list[str] = []
+        previous_step = None
+        for item in self.items:
+            if item.kind != "text" or not item.text:
+                continue
+            if groups and item.step_index == previous_step:
+                groups[-1] += item.text  # physical hard-split parts were contiguous
+            else:
+                groups.append(item.text)
+            previous_step = item.step_index
+        return tuple(groups)
+
+    @property
+    def confirmed_text(self) -> str:
+        return "\n".join(self.confirmed_texts)
+
+    @property
+    def confirmed_attachments(self) -> tuple[Any, ...]:
+        return tuple(item.attachment for item in self.items if item.kind == "attachment")
+
+    @property
+    def message_ids(self) -> tuple[int, ...]:
+        return tuple(item.message_id for item in self.items if item.message_id is not None)
+
+    @property
+    def any_confirmed(self) -> bool:
+        return bool(self.items)
+
+    @property
+    def complete(self) -> bool:
+        return self.status == "delivered"
+
+    def as_summary(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "reason": self.reason,
+            "uncertain": self.uncertain,
+            "confirmed_texts": list(self.confirmed_texts),
+            "confirmed_attachments": len(self.confirmed_attachments),
+            "message_ids": list(self.message_ids),
+        }
+
+    @classmethod
+    def from_legacy(cls, texts: list[str]) -> DeliveryResult:
+        """Compatibility for injected callbacks whose contract is actually-sent text."""
+        items = tuple(
+            ConfirmedDelivery("text", str(text), step_index=i)
+            for i, text in enumerate(texts)
+            if str(text)
+        )
+        return cls("delivered" if items else "not_sent", items, "legacy_sender_report")
+
+
+class DeliveryCancelled(asyncio.CancelledError):
+    """Cancellation propagated together with any already acknowledged prefix."""
+
+    def __init__(self, result: DeliveryResult) -> None:
+        super().__init__("Delivery cancelled")
+        self.result = result
 
 
 class TurnMessage(BaseModel):

@@ -267,6 +267,11 @@ class TestInitiativeEndToEnd:
 
         scheduler = BehaviorScheduler(bot, bot.behavior, tick_seconds=1)
         await scheduler.tick()
+        assert bot.adapter.sent_texts() == []  # No enrollment, no send.
+        assert await scheduler.authorize_delivery_scope(
+            "private:777", reason="synthetic owner reviewed", producers_quiesced=True
+        )
+        await scheduler.tick()
 
         texts = bot.adapter.sent_texts()  # type: ignore[attr-defined]
         assert texts == ["你那个音乐页面后来搞好了吗"] or len(texts) == 1

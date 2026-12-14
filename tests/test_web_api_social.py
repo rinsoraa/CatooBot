@@ -487,3 +487,81 @@ class TestSocialSpacesAndOverview:
             status, payload = await client.get("/api/v1/social/overview")
             assert status == 200
             assert "enabled" in payload["data"]
+
+
+class TestSocialSessionMessages:
+    """两个只读会话端点（阶段2 批准）：鉴权拒绝、空会话、正常返回。
+
+    复用 ``AdminService.list_sessions`` / ``session_context``，只读不写。
+    """
+
+    async def test_recent_anonymous_is_401(self, tmp_path) -> None:  # type: ignore[no-untyped-def]
+        async with api_server(tmp_path) as (client, _bot, _server):
+            status, payload = await client.get("/api/v1/social/sessions/recent")
+            assert status == 401
+            assert error_code(payload) == "auth.unauthorized"
+
+    async def test_messages_anonymous_is_401(self, tmp_path) -> None:  # type: ignore[no-untyped-def]
+        async with api_server(tmp_path) as (client, _bot, _server):
+            status, payload = await client.get("/api/v1/social/sessions/private:x/messages")
+            assert status == 401
+            assert error_code(payload) == "auth.unauthorized"
+
+    async def test_recent_empty(self, tmp_path) -> None:  # type: ignore[no-untyped-def]
+        async with api_server(tmp_path) as (client, _bot, _server):
+            await client.login()
+            status, payload = await client.get("/api/v1/social/sessions/recent")
+            assert status == 200
+            assert payload["data"] == {"items": [], "count": 0}
+
+    async def test_messages_empty_session(self, tmp_path) -> None:  # type: ignore[no-untyped-def]
+        async with api_server(tmp_path) as (client, _bot, _server):
+            await client.login()
+            status, payload = await client.get("/api/v1/social/sessions/group:nothing/messages")
+            assert status == 200
+            data = payload["data"]
+            assert data["session_id"] == "group:nothing"
+            assert data["items"] == []
+            assert data["count"] == 0
+
+    async def test_recent_lists_sessions_without_body(self, tmp_path) -> None:  # type: ignore[no-untyped-def]
+        async with api_server(tmp_path) as (client, bot, _server):
+            now = int(time.time())
+            await bot.database.execute(
+                "INSERT INTO conversations (session_id, role, content, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                ("private:10001", "user", "你好", now),
+            )
+            await bot.database.execute(
+                "INSERT INTO conversations (session_id, role, content, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                ("private:10001", "assistant", "喵~", now + 1),
+            )
+            await client.login()
+            status, payload = await client.get("/api/v1/social/sessions/recent")
+            assert status == 200
+            data = payload["data"]
+            assert data["count"] == 1
+            row = data["items"][0]
+            assert row["session_id"] == "private:10001"
+            assert row["messages"] == 2
+            assert row["type"] == "private"
+            # 会话列表不含正文
+            assert "content" not in row
+
+    async def test_messages_returns_rows(self, tmp_path) -> None:  # type: ignore[no-untyped-def]
+        async with api_server(tmp_path) as (client, bot, _server):
+            now = int(time.time())
+            await bot.database.execute(
+                "INSERT INTO conversations (session_id, role, content, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                ("private:10001", "user", "你好", now),
+            )
+            await client.login()
+            status, payload = await client.get("/api/v1/social/sessions/private:10001/messages")
+            assert status == 200
+            data = payload["data"]
+            assert data["session_id"] == "private:10001"
+            assert data["count"] == 1
+            assert set(data["items"][0]) == {"id", "role", "content", "created_at"}
+            assert data["items"][0]["content"] == "你好"

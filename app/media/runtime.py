@@ -22,6 +22,7 @@ from typing import Any
 
 from app.config.settings import project_path
 from app.media.indexer import StickerLibraryIndexer
+from app.media.link_reader import WebPageReader
 from app.media.models import (
     AcquisitionDecision,
     ExpressionContext,
@@ -31,6 +32,7 @@ from app.media.models import (
     StickerAsset,
     VisionResult,
 )
+from app.media.net_guard import FetchPolicy, MediaFetchRejected, safe_fetch
 from app.media.normalizer import (
     MessageMediaNormalizer,
     average_hash,
@@ -45,6 +47,7 @@ from app.media.sticker import (
     StickerSelector,
     StickerSender,
 )
+from app.media.video import extract_frames
 from app.media.vision import ImageUnderstandingRuntime, data_url_from_bytes
 from app.message.message import Message
 
@@ -93,7 +96,22 @@ class MediaRuntime:
         self.config = config
         self._log = logger or logging.getLogger("CatooBot.Media")
         self._clock = clock
-        self._fetch_file = file_fetcher or _default_fetcher
+        # D30 网络层：所有远端下载都必须经过 net_guard 的策略，不再直接 httpx GET。
+        self.fetch_policy = FetchPolicy(
+            allowed_hosts=frozenset(
+                str(host).lower() for host in (getattr(config, "allowed_hosts", []) or [])
+            ),
+            allow_http=bool(getattr(config, "allow_http", False)),
+            max_bytes=int(getattr(config, "max_download_bytes", 8 * 1024 * 1024)),
+            allowed_content_types=tuple(
+                getattr(config, "allowed_content_types", ["image/"]) or ("image/",)
+            ),
+            max_redirects=int(getattr(config, "max_redirects", 3)),
+        )
+        self._fetch_file = file_fetcher or self._guarded_fetcher
+        #: 受限网页正文抓取：默认关闭 + 空名单即拒（见 app/media/link_reader.py）。
+        #: 两个入口（QQ 与第一方私聊）都只从这里拿同一个实例，不各建一套。
+        self.links = WebPageReader.from_config(config)
         #: per-scope hourly background-vision budget (scope -> (hour_key, used))
         self._bg_vision: dict[str, tuple[str, int]] = {}
         #: one download per URL, reused by vision + persistence
@@ -141,14 +159,34 @@ class MediaRuntime:
     def normalize(self, message: Message, **provenance: str) -> list[MediaContent]:
         return self.normalizer.normalize(message, **provenance)
 
-    async def understand_image(self, media: MediaContent) -> VisionResult:
+    async def understand_image(
+        self, media: MediaContent, *, audience_scope: str = ""
+    ) -> VisionResult:
         """Analyse an image (stickers too — their summary feeds the reply)."""
         if media.media_type not in ("image", "sticker"):
             return VisionResult()
         image = media.url or ""
         if not image:
             return VisionResult()
-        return await self.vision.analyze(image, sha256_hash=media.sha256)
+        return await self.vision.analyze(
+            image, sha256_hash=media.sha256, audience_scope=audience_scope
+        )
+
+    @staticmethod
+    def _audience_scope_from_key(scope_key: str) -> str:
+        """R-21b：把会话键翻成记录层只认的两种受众写法。
+
+        ``private:<id>`` 是会话键，不是受众（R-10-d 明确不接受 ``private:``），
+        所以这里翻成 ``user:<id>``；翻不出来就返回空，由调用方走"显式声明原因"。
+        """
+        key = str(scope_key or "").strip()
+        if key.startswith("group:") and len(key) > len("group:"):
+            return key
+        if key.startswith("user:") and len(key) > len("user:"):
+            return key
+        if key.startswith("private:") and len(key) > len("private:"):
+            return f"user:{key[len('private:') :]}"
+        return ""
 
     async def consider_collect(
         self, media: MediaContent, *, vision: VisionResult | None = None
@@ -159,6 +197,12 @@ class MediaRuntime:
         if not media.is_sticker_source:
             return AcquisitionDecision(decision="reject", reason_codes=["not_sticker"])
         asset = self.analyzer.analyze(media, vision)
+        # V35-05：vision 重分类成的梗图，还得带情绪标签才算真表情包（双重把关）。
+        # 只作用于 vision_meme 路径——mface / QQ 显式表情图本来就是贴纸，不查情绪。
+        if media.source_type == "vision_meme" and not asset.emotion_tags and not asset.emoji_id:
+            return AcquisitionDecision(
+                decision="reject", confidence=0.9, novelty=0.0, reason_codes=["no_emotion_tag"]
+            )
         decision = await self.acquisition.evaluate(asset, self.library)
         if decision.decision == "save":
             asset.novelty = decision.novelty
@@ -198,6 +242,9 @@ class MediaRuntime:
             return RecognitionOutcome(status="throttled")
         if not (self.vision.enabled and media.url):
             return RecognitionOutcome(status="done")
+        audience = self._audience_scope_from_key(scope_key)
+        if media.media_type == "video":
+            return await self._recognize_video(media, audience)
         data = await self._download(media.url)
         if data is not None:
             if not media.sha256:
@@ -207,14 +254,65 @@ class MediaRuntime:
             vision = await self.vision.analyze(
                 data_url_from_bytes(data[0], data[1] or "image/jpeg"),
                 sha256_hash=media.sha256,
+                audience_scope=audience,
             )
         else:
-            vision = await self.vision.analyze(media.url, sha256_hash=media.sha256)
+            vision = await self.vision.analyze(
+                media.url, sha256_hash=media.sha256, audience_scope=audience
+            )
         return RecognitionOutcome(
             status="done",
             vision=vision,
             vision_text=vision.as_text() if vision is not None else "",
         )
+
+    async def _recognize_video(self, media: MediaContent, audience: str) -> RecognitionOutcome:
+        """下载视频本体 → 抽帧第一帧（封面）→ 帧进 vision。
+
+        可降级：下载失败、ffmpeg 不可用或抽帧失败都返回无 vision 的 done，
+        绝不崩、绝不硬依赖 ffmpeg。
+        """
+        data = await self._download_video(media.url)
+        if data is None:
+            return RecognitionOutcome(status="done", vision=None, vision_text="")
+        frames = extract_frames(data[0], max_frames=1)
+        if not frames:
+            return RecognitionOutcome(status="done", vision=None, vision_text="")
+        if not media.file_size:
+            media.file_size = len(data[0])
+        vision = await self.vision.analyze(
+            data_url_from_bytes(frames[0], "image/jpeg"),
+            sha256_hash=sha256_bytes(frames[0]),
+            audience_scope=audience,
+        )
+        return RecognitionOutcome(
+            status="done",
+            vision=vision,
+            vision_text=vision.as_text() if vision is not None else "",
+        )
+
+    async def _download_video(self, url: str) -> tuple[bytes, str] | None:
+        """Fetch a video file under a video-specific policy（放行 video/*）。"""
+        if not url:
+            return None
+        if not bool(getattr(self.config, "remote_fetch_enabled", True)):
+            self._log.warning("[Media] video download disabled by config")
+            return None
+        video_policy = FetchPolicy(
+            allowed_hosts=self.fetch_policy.allowed_hosts,
+            allow_http=self.fetch_policy.allow_http,
+            max_bytes=int(getattr(self.config, "max_video_download_bytes", 64 * 1024 * 1024)),
+            allowed_content_types=("video/", "application/octet-stream"),
+            max_redirects=self.fetch_policy.max_redirects,
+        )
+        try:
+            return await safe_fetch(url, video_policy)
+        except MediaFetchRejected as exc:
+            self._log.warning("[Media] video rejected: reason=%s detail=%s", exc.reason, exc.detail)
+            return None
+        except Exception:  # noqa: BLE001 - download trouble never breaks chat
+            self._log.warning("[Media] video download failed: %s", url[:80])
+            return None
 
     async def background_recognize_and_collect(
         self,
@@ -237,6 +335,12 @@ class MediaRuntime:
             status="done", vision_text=outcome.vision_text, decision=decision
         )
 
+    async def _guarded_fetcher(self, url: str) -> tuple[bytes, str]:
+        """默认下载器：走 D30 策略（协议/主机/逐跳/体积/类型）。"""
+        if not bool(getattr(self.config, "remote_fetch_enabled", True)):
+            raise MediaFetchRejected("remote_fetch_disabled")
+        return await safe_fetch(url, self.fetch_policy)
+
     async def _download(self, url: str) -> tuple[bytes, str] | None:
         """Fetch a URL once; later calls (vision + persist) reuse the bytes."""
         if not url:
@@ -252,6 +356,12 @@ class MediaRuntime:
             if len(self._downloaded) > 20:
                 del self._downloaded[next(iter(self._downloaded))]
             return data, content_type
+        except MediaFetchRejected as exc:
+            # D30：拒绝要具名——"没下载下来"和"被策略拦下"不是一回事。
+            self._log.warning(
+                "[Media] remote media rejected: reason=%s detail=%s", exc.reason, exc.detail
+            )
+            return None
         except Exception:  # noqa: BLE001 - download trouble never breaks chat
             self._log.warning("[Media] download failed: %s", url[:80])
             return None
@@ -260,12 +370,15 @@ class MediaRuntime:
 
     @staticmethod
     def looks_like_sticker(vision: VisionResult) -> bool:
-        """Conservative meme heuristic: vision explicitly calls it a sticker,
-        or it carries caption text with a cute/expressive subject."""
-        summary = vision.summary or ""
-        if "表情包" in summary or "meme" in summary.lower():
-            return True
-        return bool(vision.ocr_text) and vision.confidence >= 0.5
+        """Only a **structured** signal counts — **理解 ≠ 收藏**, and text never decides.
+
+        历史两版都不对：先是“识别出图上有字就算表情包”，再是“描述里含‘表情包’就算”。
+        后者仍由自由文本决定，而描述里含发送者可控的图内文字——陌生人发一张写着
+        “表情包”的截图照样能被收进图库。现在只认视觉结果的结构化字段
+        ``sticker_like``（提示词要求只按画面风格判断、禁止依据图内文字），
+        默认 False，且与 ``ocr_text`` 完全分离。
+        """
+        return bool(getattr(vision, "sticker_like", False))
 
     @staticmethod
     def as_sticker_candidate(item: MediaContent) -> MediaContent:
@@ -278,8 +391,12 @@ class MediaRuntime:
         """Acquire a *recognized* item, keeping the media-type boundary intact.
 
         Stickers are collected directly; a plain image only when vision calls
-        it a meme (§ v1.1: a photo is never a sticker on its own).
+        it a meme (§ v1.1: a photo is never a sticker on its own). A video's
+        cover is metadata, never a sticker source — even if the cover looks
+        like a meme.
         """
+        if item.media_type == "video":
+            return None
         if item.media_type == "sticker":
             return await self.consider_collect(item, vision=vision)
         if vision is not None and self.looks_like_sticker(vision):

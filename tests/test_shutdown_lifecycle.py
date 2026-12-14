@@ -137,6 +137,7 @@ async def test_bot_shutdown_freezes_before_long_cleanup() -> None:
             order.append("coordinator")
 
     bot = object.__new__(Bot)
+    bot._text_baseline = None
     bot.minecraft = _Minecraft()  # type: ignore[assignment]
     bot.task_coordinator = _Coordinator()  # type: ignore[assignment]
 

@@ -115,6 +115,10 @@ class WorldObjectItem(BaseModel):
     kind: str = "object"  # furniture / appliance / container / wearable
     interactions: list[str] = Field(default_factory=list)
     state: dict[str, Any] = Field(default_factory=dict)
+    #: V35-03 D20: per-field domains for ``state`` (``{"level": [0.0, 1.0]}``).
+    #: An effect may move a bounded field but never past its domain — 扔垃圾's
+    #: ``-1.0`` used to walk ``trash_bag.level`` to -16.05, which is not a level.
+    state_bounds: dict[str, list[float]] = Field(default_factory=dict)
     inventory_key: str = ""  # when it holds items (fridge…)
     owner: str = ""
     #: semantic tags for fact injection (吃喝/猫/游戏/快递…) — see facts.py
@@ -211,8 +215,21 @@ class ActionDefinition(BaseModel):
     social_space: str = ""
     # walk somewhere while it runs (shops); she returns home on completion
     destination: str = ""
+    #: V35-03 D15: the authored destination chain (``["outside", "neighborhood"]``).
+    #: ``destination`` above is the pick made against the *bible's* space set at
+    #: compile time, but the live world can be smaller (a restored snapshot may
+    #: predate a space), so the runtime re-resolves against the real spaces.
+    destination_alternatives: list[str] = Field(default_factory=list)
+    #: V35-03 D16: modes this action is bound to. The template only exists in a
+    #: world that declares them, and it is only selectable while one is active —
+    #: otherwise it would sit in the catalogue with no state that can ever pick it.
+    requires_mode: list[str] = Field(default_factory=list)
     # only sensible while the listed items are empty: {"fridge": ["可乐"]}
     requires_absent: dict[str, list[str]] = Field(default_factory=dict)
+    #: V35-03 D22: object id → lowest ``state["level"]`` that still justifies the
+    #: action (``{"trash_bag": 0.0}`` = "do not take out an empty bag"). Data, not a
+    #: branch in the engine: any container action can declare its own floor.
+    requires_object_level_above: dict[str, float] = Field(default_factory=dict)
 
 
 class ActionInstance(BaseModel):

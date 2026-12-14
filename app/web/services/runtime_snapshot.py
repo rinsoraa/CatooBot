@@ -55,6 +55,32 @@ def onebot_block(bot: Any) -> dict[str, Any]:
     return dict(gateway.stats())
 
 
+def core_friend_block(bot: Any) -> dict[str, Any]:
+    """「主人 = 核心好友」这份绑定的只读投影（``GET /api/v1/runtime``）。
+
+    这一块是 ``verified`` 的 API 侧消费点：没有档案可对照时绑定会被保留，
+    但状态必须是 ``unverified_no_archive``，而不是装成已校验。
+    页面呈现第 2 阶段才接（现前端产物没有消费这个键的代码）；
+    日志侧另有启动说明 ``core_friend_binding.unverified``。
+    号码与称呼一个都不出现。
+    """
+    binding = getattr(bot, "core_friend_binding", None)
+    if not isinstance(binding, dict):
+        return {"bound": 0, "verified": None, "state": "unknown", "reason": ""}
+    bound = binding.get("bound") or {}
+    if not bound:
+        return {"bound": 0, "verified": True, "state": "unbound", "reason": ""}
+    if binding.get("verified") is False:
+        return {
+            "bound": len(bound),
+            "verified": False,
+            "state": "unverified_no_archive",
+            "reason": "沙盒没开或没起来（档案读不出来也算），或档案没有声明核心好友："
+            "这次绑定没经过档案校验",
+        }
+    return {"bound": len(bound), "verified": True, "state": "verified", "reason": ""}
+
+
 def database_size_bytes(bot: Any, *, connected: bool) -> int | None:
     """sqlite 文件大小；内存库 / 不可读 / 未连接时为 null（不猜）。"""
     if not connected or getattr(bot, "database", None) is None:

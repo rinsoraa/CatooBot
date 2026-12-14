@@ -152,14 +152,15 @@ class TestFailFast:
             await router.chat(request())
         assert provider.call_count("B") == 0  # same provider: no point retrying
 
-    async def test_invalid_request_aborts_all(self) -> None:
+    async def test_invalid_request_fails_over(self) -> None:
+        # R-38（最终口径）：InvalidRequestError 也切换，只有 AuthenticationError abort。
         router, provider, _ = make_router(
-            {"A": [InvalidRequestError("mock", "bad prompt")], "B": ["never"]},
+            {"A": [InvalidRequestError("mock", "bad prompt")], "B": ["recovered"]},
             model_names=["A", "B"],
         )
-        with pytest.raises(InvalidRequestError):
-            await router.chat(request())
-        assert provider.call_count("B") == 0
+        response = await router.chat(request())
+        assert response.content == "recovered"
+        assert provider.call_count("B") == 1
 
 
 class TestCooldown:

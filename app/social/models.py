@@ -153,6 +153,25 @@ class ParticipationDecision(BaseModel):
     response_goal: str = ""
     target_message_ids: list[str] = Field(default_factory=list)
     scores: RelevanceScores = Field(default_factory=RelevanceScores)
+    #: V35-04 M3（Life 口径 §12 / Chief 2026-11-03 裁定）：这次观察的**输入指纹**与
+    #: **受众边界**，由 :class:`~app.social.observer.GroupObserver` 在写日志行的同一处算出
+    #: 并带回来，供 ``_record_observation`` 原样落进 ``detail``。
+    #:
+    #: 为什么不在这里/在落库处重算：``scope_hash`` 是 ``sha256(prompt)[:16]``，只有观察者
+    #: 手里有那份 prompt。两边各算一次就等于制造第二个真值，日后一改 prompt 组装就会错位，
+    #: 而错位恰恰是“日志面与 DB 面可交叉”这件事唯一要防的失效模式。
+    #:
+    #: 规则回退路径（没有模型调用、没有 prompt）留空串，不伪造一个值 —— 空串的含义是
+    #: “本次没有日志行可交叉”，与“交叉失败”必须区分得开。
+    scope_hash: str = ""
+    #: 受众边界，形如 ``group:<group_id>``；``topic`` 是人类可读标签，**不得**填进这里。
+    audience_scope: str = ""
+    #: ``scope_hash`` 为空时的**具名原因**（Life §12.7 / R-ABSENT-REASON）。
+    #:
+    #: 空白和“有原因的空白”必须能被机器区分：空哈希 + 具名原因 → 该行不参与交叉、
+    #: 不算缺口；空哈希而无原因 → 记 ``NOT_JUDGEABLE``。哈希非空时本字段为 ``""``。
+    #: 当前唯一取值：``rule_fallback_no_prompt``（引擎不可用/未启用，压根没组装 prompt）。
+    scope_hash_absent_reason: str = ""
 
     @property
     def should_reply(self) -> bool:

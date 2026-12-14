@@ -341,7 +341,9 @@ class TestImport:
         return pkg
 
     def _transfer(self, database, tmp_path):  # type: ignore[no-untyped-def]
-        return CharacterDataTransfer(database, backup_dir=tmp_path / "backups")
+        return CharacterDataTransfer(
+            database, backup_dir=tmp_path / "backups", offline_maintenance=True
+        )
 
     async def test_roundtrip_to_a_fresh_db(self, tmp_path) -> None:
         pkg = await self._package(tmp_path)
@@ -388,7 +390,6 @@ class TestImport:
     async def test_overwrites_and_backs_up(self, tmp_path) -> None:
         pkg = await self._package(tmp_path)
         target = await make_db_at(tmp_path, "target.db")
-        await seed_character(target)
         # put a marker the package does not contain, so overwrite is provable
         await target.execute(
             "INSERT INTO memories (scope_key, user_id, category, content, content_hash,"
@@ -404,6 +405,31 @@ class TestImport:
             assert Path(report["backup"]).exists()
             rows = await target.fetchall("SELECT content FROM memories")
             assert {r["content"] for r in rows} == {"她记得我喜欢草莓蛋糕", "上周我们聊过杭州出差"}
+        finally:
+            await target.close()
+
+    async def test_requires_offline_and_verified_backup(self, tmp_path, monkeypatch) -> None:
+        from app.sandbox.lifecycle import CharacterLifecycleManager
+
+        pkg = await self._package(tmp_path)
+        target = await make_db_at(tmp_path, "protected.db")
+        try:
+            await seed_character(target)
+            before = await target.fetchall("SELECT id, content FROM memories ORDER BY id")
+            online = await CharacterDataTransfer(target).import_character(
+                pkg, confirm=True, dry_run=False
+            )
+            assert online == {"ok": False, "reason": "offline_maintenance_required"}
+
+            async def unavailable_backup(self):
+                return None
+
+            monkeypatch.setattr(CharacterLifecycleManager, "backup", unavailable_backup)
+            offline = await self._transfer(target, tmp_path).import_character(
+                pkg, confirm=True, dry_run=False
+            )
+            assert offline == {"ok": False, "reason": "backup_failed"}
+            assert await target.fetchall("SELECT id, content FROM memories ORDER BY id") == before
         finally:
             await target.close()
 

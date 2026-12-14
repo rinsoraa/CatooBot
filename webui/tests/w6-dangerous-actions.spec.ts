@@ -533,28 +533,20 @@ describe('W6 危险动作确认门（§37/§38）', () => {
     wrapper.unmount()
   })
 
-  it('世界重置：确认前零请求，确认后 body 带 confirm=reset', async () => {
+  it('世界重置：只能离线执行，界面不能提交任何重置请求', async () => {
     const calls = installFetch((request) => {
-      const path = pathOf(request)
-      if (path === '/api/v1/world' && request.method === 'GET') return ok(WORLD)
-      if (path === '/api/v1/world/control/reset' && request.method === 'POST') return ok({ ok: true, phase: 'day' })
+      if (pathOf(request) === '/api/v1/world' && request.method === 'GET') return ok(WORLD)
       return unhandled(request)
     })
 
     const { wrapper } = await mountPage(World)
-    await wrapper.get('[data-test="world-control-reset"]').trigger('click')
+    const reset = wrapper.get('[data-test="world-control-reset"]')
+    expect(reset.attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-test="world-control-note-reset"]').text()).toContain('app.maintenance.reset')
+    await reset.trigger('click')
     await flushAll()
-    expect(dialogVisible(wrapper)).toBe(true)
-    expect(wrapper.get('[role="dialog"]').text()).toContain('不可撤销')
-    expect(writes(calls), '确认前不应重置世界').toHaveLength(0)
-
-    await wrapper.get('[data-test="confirm"]').trigger('click')
-    await flushAll()
-
-    const control = writes(calls)
-    expect(control).toHaveLength(1)
-    expect(pathOf(control[0] as MockRequest)).toBe('/api/v1/world/control/reset')
-    expect(control[0]?.body).toEqual({ confirm: 'reset' })
+    expect(dialogVisible(wrapper)).toBe(false)
+    expect(writes(calls)).toHaveLength(0)
     wrapper.unmount()
   })
 

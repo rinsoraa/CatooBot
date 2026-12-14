@@ -18,9 +18,12 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 import app.ai.providers  # noqa: F401 - importing registers built-in provider types
-from app.ai.probe import PROBE_DEGRADED_NOTE, PROBE_PROMPT, probe_request, truncated_by_budget
+from app.ai.errors import AllModelsFailedError
+from app.ai.probe import PROBE_DEGRADED_NOTE, PROBE_PROMPT, probe_request
 from app.ai.provider import _PROVIDER_FACTORIES
-from app.config.settings import load_config, write_overrides
+from app.ai.router import observe_probe
+from app.config.overrides_io import mutate_overrides
+from app.config.settings import load_config
 from app.utils.logger import redact
 from app.web import config_registry as registry
 from app.web.api_errors import bad_request, conflict, not_found
@@ -314,8 +317,24 @@ class AIAdminService:
         if used and isinstance(section, dict):
             remaining = [m.model_dump() for m in self._ai.models if m.provider != name]
             models_removed = len(self._ai.models) - len(remaining)
-            section["models"] = remaining
-        write_overrides(overrides, self.config_admin.overrides_path)
+
+        # Re-read under the shared lock and apply the same edit to that payload
+        # (V35-08 D8): the read above only decides whether the delete is allowed,
+        # it must not be the copy that gets written back.
+        def _delete(current: dict[str, Any]) -> dict[str, Any]:
+            current_section = current.get("ai")
+            current_providers = (
+                current_section.get("providers") if isinstance(current_section, dict) else None
+            )
+            if isinstance(current_providers, dict):
+                current_providers.pop(name, None)
+            if used and isinstance(current_section, dict):
+                current_section["models"] = [
+                    m.model_dump() for m in self._ai.models if m.provider != name
+                ]
+            return current
+
+        mutate_overrides(_delete, path=self.config_admin.overrides_path)
         fresh = load_config(overrides_path=self.config_admin.overrides_path)
         await self.config_admin.apply(fresh)
         self._log.info("[AIAdmin] provider '%s' deleted (models removed: %d)", name, models_removed)
@@ -459,6 +478,7 @@ class AIAdminService:
         这是 W4 统一后的**唯一**测试结果形状（docs/WEBUI_v1.0_API契约.md §6）：
         ``ok / model / requested_model / latency_ms / http_status /
         http_status_source / error_type / message / response``。
+        ok 只表示路由链结果；routed_alias 与 probe_verdict 区分目标和备用。
         诊断请求不写 Memory / Conversation / Experience。
         """
         if not any(m.name == name for m in self._ai.models):
@@ -466,13 +486,18 @@ class AIAdminService:
         request = probe_request(name, prompt=prompt or PROBE_PROMPT)
         started = time.perf_counter()
         try:
-            response = await self.bot.ai.router.chat(request)
+            with observe_probe(request) as trace:
+                response = await self.bot.ai.router.chat(request)
         except Exception as exc:  # noqa: BLE001 - the test's whole job is to report failures
-            if truncated_by_budget(exc):
+            if isinstance(exc, AllModelsFailedError) and trace.truncated is not None:
                 # 上游已回应（200 + completion tokens），只是探测预算被推理占满：
                 # 端点是活的，不能报成失败（2026-10-05 复盘：8-token 探针对推理模型恒假失败）
                 return {
                     "ok": True,
+                    "routed_alias": trace.truncated,
+                    "probe_verdict": (
+                        "truncated" if trace.truncated == name else "fallback_truncated"
+                    ),
                     "requested_model": name,
                     "model": name,
                     "provider": getattr(exc, "provider", "") or "",
@@ -487,6 +512,8 @@ class AIAdminService:
             status, source = http_status_for(exc)
             return {
                 "ok": False,
+                "routed_alias": None,
+                "probe_verdict": "failed",
                 "requested_model": name,
                 "model": name,
                 "provider": "",
@@ -500,6 +527,14 @@ class AIAdminService:
             }
         return {
             "ok": True,
+            "routed_alias": trace.selected,
+            "probe_verdict": (
+                "unverified"
+                if trace.selected is None
+                else "target"
+                if trace.selected == name
+                else "fallback"
+            ),
             "requested_model": name,
             # the alias the operator configured …
             "model": name,

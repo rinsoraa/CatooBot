@@ -48,6 +48,34 @@ class PluginManifestError(Exception):
     """A plugin manifest is missing, malformed or unsupported."""
 
 
+class PluginDependency(BaseModel):
+    """One entry of ``dependencies`` (V35-08 D7).
+
+    ``version`` is optional and read as a *minimum*: ``">= 1.2.0"`` in semver
+    terms, compared as three integers. Ranges/wildcards are deliberately out of
+    scope for this milestone (they need a real resolver).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    version: str = ""
+
+    @field_validator("id")
+    @classmethod
+    def _check_id(cls, value: str) -> str:
+        if not _ID_RE.match(value):
+            raise ValueError(f"dependency id {value!r} must be reverse-DNS style")
+        return value
+
+    @field_validator("version")
+    @classmethod
+    def _check_version(cls, value: str) -> str:
+        if value and not _VERSION_RE.match(value):
+            raise ValueError(f"dependency version {value!r} must be MAJOR.MINOR.PATCH")
+        return value
+
+
 class PluginManifest(BaseModel):
     """Parsed ``plugin.json`` (unknown fields are rejected — typos must not pass)."""
 
@@ -60,6 +88,9 @@ class PluginManifest(BaseModel):
     capabilities: frozenset[str] = frozenset({"message.read"})
     author: str = ""
     description: str = ""
+    #: Optional (default empty) so existing manifests stay valid — making it
+    #: required would break both bundled plugins on the next start.
+    dependencies: list[PluginDependency] = []
 
     @field_validator("id")
     @classmethod

@@ -84,6 +84,8 @@ class ToolExecutor:
         call: ToolCall,
         context: ToolContext,
         budget: TurnBudget,
+        *,
+        dispatch_check=None,
     ) -> ToolResult:
         """Authorize and run one tool call; never raises."""
         started = time.perf_counter()
@@ -175,7 +177,15 @@ class ToolExecutor:
         for attempt in range(1, attempts + 1):
             try:
                 async with self._semaphore:
-                    raw = await asyncio.wait_for(tool.execute(arguments, context), timeout=timeout)
+
+                    async def dispatch():
+                        if dispatch_check is not None and not dispatch_check():
+                            return self._error_result(
+                                call.name, "dispatch authority changed", "dispatch_revoked"
+                            )
+                        return await tool.execute(arguments, context)
+
+                    raw = await asyncio.wait_for(dispatch(), timeout=timeout)
                 result = self.processor.process(raw)
                 break
             except TimeoutError:

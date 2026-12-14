@@ -126,6 +126,142 @@ class _GuardedBotApi:
         return getattr(self._api, name)
 
 
+class _GuardedScheduler:
+    """Scheduler view that stamps the plugin as the job owner (V35-08 D11/D17).
+
+    Ownership cannot be recorded by a helper alone: ``PluginApi.__getattr__``
+    hands out real objects, so a plugin can call ``bot.scheduler.register_job``
+    directly. Stamping at this boundary means every path — helper or direct —
+    registers under ``plugin:<id>`` and is therefore releasable.
+    """
+
+    def __init__(self, scheduler: Any, manifest: PluginManifest, guard: CapabilityGuard) -> None:
+        self._scheduler = scheduler
+        self._owner = f"plugin:{manifest.id}"
+        self._guard = guard
+
+    def register_job(self, job: Any, **_ignored: Any) -> None:
+        # owner is ours to set: a plugin-supplied owner= is discarded, never merged.
+        self._guard.require("schedule", "scheduler.register_job")
+        self._scheduler.register_job(job, owner=self._owner)
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return getattr(self._scheduler, name)
+
+
+class _GuardedConversation:
+    """Conversation runtime view that stamps the plugin as the callback owner."""
+
+    def __init__(self, conversation: Any, manifest: PluginManifest, guard: CapabilityGuard) -> None:
+        self._conversation = conversation
+        self._owner = f"plugin:{manifest.id}"
+        self._guard = guard
+
+    def bind(self, **kwargs: Any) -> None:
+        self._guard.require("services", "conversation.bind")
+        kwargs.pop("owner", None)  # the plugin never chooses its owner key
+        self._conversation.bind(owner=self._owner, **kwargs)
+
+    def unbind(self, *_args: Any, **_kwargs: Any) -> bool:
+        return bool(self._conversation.unbind(self._owner))
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return getattr(self._conversation, name)
+
+
+class _GuardedRegistry:
+    """Tool registry view: ``register`` records the plugin as owner + attribution."""
+
+    def __init__(self, registry: Any, manifest: PluginManifest, guard: CapabilityGuard) -> None:
+        self._registry = registry
+        self._plugin_id = manifest.id
+        self._guard = guard
+
+    def register(self, tool: Any, **_ignored: Any) -> None:
+        self._guard.require("tools", "tools.registry.register")
+        self._registry.register(tool, plugin=self._plugin_id, owner=f"plugin:{self._plugin_id}")
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return getattr(self._registry, name)
+
+
+class _GuardedToolContainer:
+    """Wraps router/executor/orchestrator so ``.registry`` cannot leak the real one.
+
+    ``ToolRuntime`` shares one registry with its router / executor / orchestrator,
+    and each of those exposes it as a public attribute. Without this wrapper a
+    plugin could reach the real registry through ``bot.tools.router.registry`` and
+    register a tool whose owner defaults to ``builtin`` — a tool that no plugin
+    release would ever clean up (V35-08 D18-2).
+    """
+
+    _MAX_DEPTH = 3
+
+    def __init__(self, target: Any, registry: _GuardedRegistry, depth: int = 0) -> None:
+        self._target = target
+        self._registry = registry
+        self._depth = depth
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        if name == "registry":
+            return self._registry
+        return _wrap_tool_value(getattr(self._target, name), self._registry, self._depth + 1)
+
+    def __repr__(self) -> str:  # pragma: no cover - debug helper
+        return f"<guarded {type(self._target).__name__}>"
+
+
+def _wrap_tool_value(value: Any, registry: _GuardedRegistry, depth: int = 0) -> Any:
+    """Return ``value``, or a guarded view of it if it exposes the tool registry."""
+    from app.tools.registry import ToolRegistry
+
+    if value is None:
+        return None
+    if isinstance(value, ToolRegistry):
+        return registry
+    if depth >= _GuardedToolContainer._MAX_DEPTH:
+        return value
+    try:
+        inner = getattr(value, "registry", None)
+    except Exception:  # noqa: BLE001 - a property that raises is not a registry holder
+        return value
+    if isinstance(inner, ToolRegistry):
+        return _GuardedToolContainer(value, registry, depth)
+    return value
+
+
+class _GuardedTools:
+    """Tool runtime view; every path to the registry goes through the wrapper."""
+
+    def __init__(self, tools: Any, manifest: PluginManifest, guard: CapabilityGuard) -> None:
+        self._tools = tools
+        self._manifest = manifest
+        self._guard = guard
+
+    def _guarded_registry(self) -> _GuardedRegistry:
+        self._guard.require("tools", "tools.registry")
+        return _GuardedRegistry(self._tools.registry, self._manifest, self._guard)
+
+    @property
+    def registry(self) -> _GuardedRegistry:
+        return self._guarded_registry()
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        if name == "registry":
+            return self._guarded_registry()
+        return _wrap_tool_value(getattr(self._tools, name), self._guarded_registry())
+
+
 class PluginApi:
     """The bot a plugin sees: services pass through, the outside world is gated.
 
@@ -152,6 +288,11 @@ class PluginApi:
 
     # --------------------------------------------------------- helpers
 
+    @property
+    def owner(self) -> str:
+        """The canonical resource-owner key for this plugin (V35-08 D17)."""
+        return f"plugin:{self.manifest.id}"
+
     def on_message(self, handler: Any) -> Any:
         """Subscribe to incoming messages (needs ``message.read``)."""
         self._guard.require("message.read", "on_message()")
@@ -175,15 +316,36 @@ class PluginApi:
         return await self.api.call_api(action, params, timeout)
 
     def schedule(self, job: Any) -> None:
-        """Register a background job (needs ``schedule``)."""
+        """Register a background job (needs ``schedule``). Sugar over the proxy."""
         self._guard.require("schedule", "schedule()")
-        self._bot.scheduler.register_job(job)
+        self._bot.scheduler.register_job(job, owner=self.owner)
+
+    def register_tool(self, tool: Any) -> None:
+        """Register a tool (needs ``tools``). Sugar over the proxy."""
+        self._guard.require("tools", "register_tool()")
+        self._bot.tools.registry.register(tool, plugin=self.manifest.id, owner=self.owner)
 
     # ------------------------------------------------------- pass-through
 
     def __getattr__(self, name: str) -> Any:
         if name.startswith("_"):
             raise AttributeError(name)
+        # Resource-bearing surfaces go through a proxy that stamps the owner, so
+        # direct use and helper use both stay releasable (V35-08 D11).
+        if name == "scheduler":
+            self._guard.require("schedule", "bot.scheduler")
+            target = getattr(self._bot, "scheduler", None)
+            return None if target is None else _GuardedScheduler(target, self.manifest, self._guard)
+        if name == "conversation":
+            self._guard.require("services", "bot.conversation")
+            target = getattr(self._bot, "conversation", None)
+            return (
+                None if target is None else _GuardedConversation(target, self.manifest, self._guard)
+            )
+        if name == "tools":
+            self._guard.require("tools", "bot.tools")
+            target = getattr(self._bot, "tools", None)
+            return None if target is None else _GuardedTools(target, self.manifest, self._guard)
         if name in GATED_ATTRIBUTES:
             self._guard.require(GATED_ATTRIBUTES[name], f"bot.{name}")
             return getattr(self._bot, name)

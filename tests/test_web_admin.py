@@ -221,16 +221,20 @@ async def test_webui_http_gate(tmp_path, unused_tcp_port) -> None:
             for path in other_pages:
                 async with session.get(base + path) as resp:
                     assert resp.status == 200, path
-            # persona is editable through the WebUI form — with the CSRF token
-            # the page injects (a real browser submits it back verbatim)
+            # V35-04 D25 / Owner 2026-11-02：身份在旧版页面也是**只读**的——
+            # 表单不再提交 identity，页面也没有身份输入框，服务端另有 identity_readonly 兜底。
             async with session.get(base + "/legacy/character") as resp:
                 page = await resp.text()
+                assert "Identity（只读，来自档案）" in page
+                assert "Static Facts · 角色名" in page
+                assert 'name="name"' not in page
             csrf = re.search(r'name="csrf_token" value="([^"]+)"', page)
             assert csrf is not None, "the page must ship a CSRF token"
+            before_name = bot.personas.persona.identity.name
             async with session.post(
                 base + "/legacy/character",
                 data={
-                    "name": "小夜",
+                    "name": "小夜",  # 手搓身份字段：必须无效
                     "traits": "安静",
                     "likes": "月亮",
                     "rules": "不说教",
@@ -241,7 +245,10 @@ async def test_webui_http_gate(tmp_path, unused_tcp_port) -> None:
             ) as resp:
                 assert resp.status == 200
                 assert "已保存并热加载" in await resp.text()
-            assert bot.personas.persona.identity.name == "小夜"  # hot-applied
+            # 补充字段生效，身份一个字都没变
+            assert bot.personas.persona.personality.traits == ["安静"]
+            assert bot.personas.persona.identity.name == before_name
+            assert bot.personas.persona.identity.name != "小夜"
     finally:
         await web_server.stop()
         await bot.shutdown()
@@ -381,15 +388,23 @@ class TestAdminService:
         from app.web.services.admin import AdminService
 
         admin = AdminService(bot)
-        await admin.save_persona({"identity": {"name": "小夜"}, "system_prompt": "测试。"})
+        # V35-04 D25 / Owner 2026-11-02：身份归档案所有，WebUI 只读——改身份必须被
+        # 服务端拒绝（不是只在页面上锁输入框，手搓 PATCH 也一样要被挡）。
+        with pytest.raises(ValueError, match="identity_readonly"):
+            await admin.save_persona({"identity": {"name": "小夜"}})
+        assert bot.personas.persona.identity.name != "小夜"
+
+        # 非身份字段仍然可以热更新
+        await admin.save_persona({"system_prompt": "测试。"})
         persona = await admin.get_persona()
-        assert persona.identity.name == "小夜"
-        assert bot.personas.persona.identity.name == "小夜"  # hot-applied
+        assert persona.system_prompt == "测试。"
+        assert bot.personas.persona.system_prompt == "测试。"  # hot-applied
+        kept_name = bot.personas.persona.identity.name
 
         # invalid data rejected, previous persona kept
         with pytest.raises(ValueError):
             await admin.save_persona({"identity": None})
-        assert bot.personas.persona.identity.name == "小夜"
+        assert bot.personas.persona.identity.name == kept_name
 
         # model overrides hot-apply
         assert not bot.ai.enabled  # no models in this config

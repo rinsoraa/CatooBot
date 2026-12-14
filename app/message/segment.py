@@ -146,9 +146,10 @@ class MfaceSegment(Segment):
 class VideoSegment(Segment):
     """QQ video message (``type=video``).
 
-    Recognised as a *typed* segment so the character receives a readable
-    placeholder instead of an invisible blank. The bot never downloads or
-    transcodes video — ``url``/``file`` are exposed read-only only.
+    实测（NapCat v4，2026-11-09）：video 段只有 ``file``（文件名）、``url``
+    （下载链接）、``file_size``（大小）三个字段；**没有** ``thumb``/``name``/
+    ``duration``/``width``/``height``。所以没有自带封面，封面由抽帧第一帧替代
+    （见 :func:`app.media.video.extract_frames`）。
     """
 
     @property
@@ -160,6 +161,21 @@ class VideoSegment(Segment):
     def file(self) -> str | None:
         raw = self.data.get("file")
         return str(raw) if raw is not None else None
+
+    @property
+    def name(self) -> str:
+        """显示用文件名：实测文件名落在 ``file`` 键（没有 ``name`` 键）。"""
+        raw = self.data.get("file")
+        return str(raw) if raw else ""
+
+    @property
+    def file_size(self) -> int:
+        """文件大小（字节）；缺或非整数时为 0。"""
+        raw = self.data.get("file_size")
+        try:
+            return int(raw) if raw is not None else 0
+        except (TypeError, ValueError):
+            return 0
 
 
 class FileSegment(Segment):
@@ -176,6 +192,37 @@ class FileSegment(Segment):
         return str(raw) if raw is not None else None
 
 
+class JsonSegment(Segment):
+    """QQ 富消息卡片（``type=json``）：Ark 结构，``data.data`` 是 JSON 字符串或对象。
+
+    音乐/分享/小程序卡片在 NapCat v4 下都上报成 ``json`` 段，解析见
+    :func:`app.message.card.parse_ark_card`。
+    """
+
+    @property
+    def card(self):  # noqa: ANN201 - returns CardFields | None
+        from app.message.card import parse_ark_card
+
+        return parse_ark_card(self.data.get("data"))
+
+    @property
+    def card_text(self) -> str:
+        """给角色看的可读文本；无卡片或命中注入则返回空。"""
+        card = self.card
+        if card is None:
+            return ""
+        return card.readable
+
+
+class XmlSegment(Segment):
+    """QQ XML 消息（``type=xml``）：``data.data`` 是 XML 字符串。"""
+
+    @property
+    def data_str(self) -> str:
+        raw = self.data.get("data")
+        return str(raw) if raw is not None else ""
+
+
 _TYPED_SEGMENTS: dict[str, type[Segment]] = {
     "text": TextSegment,
     "at": AtSegment,
@@ -185,4 +232,6 @@ _TYPED_SEGMENTS: dict[str, type[Segment]] = {
     "mface": MfaceSegment,
     "video": VideoSegment,
     "file": FileSegment,
+    "json": JsonSegment,
+    "xml": XmlSegment,
 }

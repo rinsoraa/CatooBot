@@ -26,7 +26,9 @@ async def expression_context(
     """Return (prompt block, used pattern ids); ("", []) when nothing to inject."""
     if not config.enabled:
         return "", []
-    patterns = await store.active_patterns(f"group:{group_id}")
+    stamp = now if now is not None else int(time.time())
+    # P1：注入顺序与衰减轨迹用同一个 now，避免“算权重用 A 时间、标 used 用 B 时间”。
+    patterns = await store.active_patterns(f"group:{group_id}", now=stamp)
     if not patterns:
         return "", []
 
@@ -44,7 +46,6 @@ async def expression_context(
     if not lines:
         return "", []
 
-    stamp = now if now is not None else int(time.time())
     for pattern_id in selected:
         await store.mark_used(pattern_id, stamp)
     if metrics is not None:

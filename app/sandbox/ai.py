@@ -39,6 +39,8 @@ class SandboxAIDecider:
         #: injected by the runtime from the CharacterDefinition
         self._character_line = ""
         self._name = ""
+        #: R-21a: 进程内单调序号，作为"确实没有回合"的替代关联键（无 PII、可 grep）。
+        self._decisions = 0
 
     def set_character_context(self, *, name: str, traits: list[str], pet_name: str = "") -> None:
         """One line of who she is — built from the seed, not from literals."""
@@ -65,10 +67,20 @@ class SandboxAIDecider:
         base = PROMPT_TEMPLATE.format(
             name=self._name or "角色", character_line=self._character_line
         )
+        self._decisions += 1
         request = AIRequest(
             messages=[ChatMessage.user(f"{base}\n\n{prompt}")],
             temperature=0.2,
-            metadata={"purpose": "sandbox"},
+            metadata={
+                "purpose": "sandbox",
+                # R-21a：沙盒 tick 本来就没有外部受众，这是**规则允许的空白**，
+                # 不是违规。以前什么都不写，于是每条都被记成
+                # `missing_audience_scope_without_reason`，把真违规淹在噪音里。
+                "audience_scope_absent_reason": "no_audience_context",
+                "trace_id_absent_reason": "scheduler_without_turn",
+                # 替代关联键：本次裁决的进程内序号。不是伪造的 trace_id（R-11-d）。
+                "job_id": f"decision:{self._decisions}",
+            },
             # 推理模型先花 completion 预算思考：500 会被推理打满 → 空正文 → 级联降级。
             # 给足「推理 + 一个 JSON」的余量（上限不是目标值，模型该短还是短）。
             max_tokens=1200,
