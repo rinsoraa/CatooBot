@@ -229,6 +229,8 @@ class _DesktopReadCapability(Tool):
 
 def windows_sid() -> str:
     """Read the current Windows process token, without shell calls or environment claims."""
+    if sys.platform != "win32":
+        raise BridgeError("windows_only")
     advapi = ctypes.WinDLL("advapi32", use_last_error=True)
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.GetCurrentProcess.restype = wintypes.HANDLE

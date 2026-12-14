@@ -62,6 +62,8 @@ from app.utils.logger import get_logger
 from app.utils.narrator import narrate
 
 if TYPE_CHECKING:
+    from app.sandbox.runtime import SandboxRuntime as LifeSandboxRuntime
+    from app.web.auth import AuthService as WebAuthService
     from app.web.server import WebServer
 
 
@@ -201,14 +203,14 @@ class Bot:
         self.response_planner = CharacterResponsePlanner(
             self.reply_timing, config.behavior.chunking
         )
-        self.response_delivery = MessageDelivery(self)
-        self.scheduler = BehaviorScheduler(self, self.behavior)
+        self.response_delivery: MessageDelivery = MessageDelivery(self)
+        self.scheduler: BehaviorScheduler = BehaviorScheduler(self, self.behavior)
 
         # v0.6 tool runtime: registry + policy + executor (tools are opt-in).
-        self.tools = ToolRuntime(config.tools, self.database)
+        self.tools: ToolRuntime = ToolRuntime(config.tools, self.database)
         self.character.tools = self.tools
         # v0.7 agent runtime: multi-step goals on top of the tool runtime.
-        self.agent = AgentRuntime(config.agent, self.ai, self.tools, self.database)
+        self.agent: AgentRuntime = AgentRuntime(config.agent, self.ai, self.tools, self.database)
         self.character.agent = self.agent
 
         # v0.9 social cognition: *when* the character joins a group conversation.
@@ -266,7 +268,7 @@ class Bot:
         )
         # v2.0 Character Life Sandbox: when enabled it IS her world — the
         # legacy WorldRuntime does not start at all (v2.0 §17-§19).
-        self.sandbox = None
+        self.sandbox: LifeSandboxRuntime | None = None
         self.lifecycle_manager = None
         if config.sandbox.enabled:
             try:
@@ -315,7 +317,7 @@ class Bot:
         # V35-02 G3: fail closed *before* the forgiving wiring below — a configured
         # id that the archive does not declare would silently promote a stranger to
         # core friend, so this raise must not be swallowed by the except below.
-        self.core_friend_binding = validate_core_friend_binding(
+        self.core_friend_binding: dict[str, Any] = validate_core_friend_binding(
             config.sandbox, bible_core_names=core_names
         )
         # ``verified=False`` 必须有人读：没有档案可对照时绑定会原样保留，用户有权
@@ -481,11 +483,11 @@ class Bot:
         from app.conversation.topic_context import ContextAssembler
 
         self._web_group_inbox = ContextAssembler(max_age=0, limit=0)
-        self.plugins = PluginLoader(self, trusted_types=trusted_plugins)
-        self.api = BotApi(self)
+        self.plugins: PluginLoader = PluginLoader(self, trusted_types=trusted_plugins)
+        self.api: BotApi = BotApi(self)
         # Single AuthService instance: the WebServer logs users in with it and the
         # config page changes passwords through it.
-        self.web_auth = None
+        self.web_auth: WebAuthService | None = None
         if config.web.enabled:
             from app.web.auth import AuthService
 

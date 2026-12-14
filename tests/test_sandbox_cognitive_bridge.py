@@ -106,9 +106,10 @@ class TestSandboxMemoryEntersChatContext:
             # Explicit public facts still enter the same B1 authorized view, not a new store.
             from app.continuity.scope import ContinuityVisibility
 
-            bot.character.extractor = None
+            # A recent event does not compete with the current-interest slot,
+            # which the previous turn may update via its post-reply observer.
             assert await bot.continuity.record_context(
-                "current_interest",
+                "recent_event",
                 "图书馆屋顶完工了",
                 scope=None,  # B1 explicitly forbids attaching a private scope to PUBLIC
                 visibility=ContinuityVisibility.PUBLIC_CHARACTER_STATE,
@@ -116,6 +117,8 @@ class TestSandboxMemoryEntersChatContext:
             )
             await bot.event_bus.emit(private_event("公开状态怎样了？", user_id=777))
             await bot.conversation.wait_idle()
+            assert len(provider.calls) == 2
+            assert provider.calls[-1]["last_user"] == "公开状态怎样了？"
             assert "图书馆屋顶" in provider.calls[-1]["messages"][0].content
         finally:
             await bot.shutdown()

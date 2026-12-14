@@ -269,34 +269,36 @@ def test_vision_is_the_shared_runtime_not_a_second_implementation() -> None:
     assert info["recognized"] is True and "一只猫" in text
 
 
-def test_video_uses_the_same_frame_extractor() -> None:
-    """视频必须抽帧再喂同一个 vision，不是自己解码。"""
+@pytest.mark.parametrize("ffmpeg_available", [True, False])
+def test_video_uses_the_same_frame_extractor(monkeypatch, ffmpeg_available) -> None:
+    """Use the shared extractor, or report unavailable without invoking it."""
     import app.media.video as video
 
-    seen: list[bytes] = []
-    original = video.extract_frames
+    seen: list[tuple[bytes, int]] = []
 
-    def fake_extract(data, **kwargs):
-        seen.append(data)
+    def fake_extract(data, *, max_frames):
+        seen.append((data, max_frames))
         return [JPG]
 
-    video.extract_frames = fake_extract
-    try:
+    monkeypatch.setattr(video, "ffmpeg_exe", lambda: "fixture-ffmpeg" if ffmpeg_available else None)
+    monkeypatch.setattr(video, "extract_frames", fake_extract)
 
-        class _Vision:
-            enabled = True
+    class _Vision:
+        enabled = True
 
-            async def analyze(self, image, *, sha256_hash="", audience_scope=""):
-                return SimpleNamespace(as_text=lambda: "一帧画面")
+        async def analyze(self, image, *, sha256_hash="", audience_scope=""):
+            return SimpleNamespace(as_text=lambda: "一帧画面")
 
-        service = _media_service(SimpleNamespace(media=SimpleNamespace(vision=_Vision())))
-        text, info = asyncio.run(service._describe_media(LocalAttachment("a.mp4", MP4), "", "1"))
-    finally:
-        video.extract_frames = original
+    service = _media_service(SimpleNamespace(media=SimpleNamespace(vision=_Vision())))
+    text, info = asyncio.run(service._describe_media(LocalAttachment("a.mp4", MP4), "", "1"))
 
-    assert seen and seen[0] == MP4, "抽帧入口必须是 app.media.video.extract_frames"
     assert info["kind"] == "video"
-    assert info["recognized"] is True
+    if ffmpeg_available:
+        assert seen == [(MP4, 1)], "抽帧入口必须是 app.media.video.extract_frames"
+        assert info["recognized"] is True and "一帧画面" in text
+    else:
+        assert not seen
+        assert info["recognized"] is False and info["reason"] == "ffmpeg_unavailable"
 
 
 # ------------------------------------------------------ 表情预览的取字节口
