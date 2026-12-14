@@ -9,12 +9,15 @@ from __future__ import annotations
 import json
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 from aiohttp import web
 
 from app.config.settings import PROJECT_ROOT
+from app.conversation.first_party import is_qq_session
 from app.web import ui
 from app.web.routes.base import WebContext, esc, format_ts, layout
+from app.web.services.admin import SessionChannelNotAllowed
 
 
 class IdentityRoutes(WebContext):
@@ -43,12 +46,20 @@ class IdentityRoutes(WebContext):
             return area(label, name, "、".join(items), 2, tip_text)
 
         body = f"""
-<div class="card"><h3>Identity</h3><form method="post" action="/character">
-{field("名字", "name", identity.name, "她自称的名字，会出现在人设与提示词里")}{field("昵称", "nickname", identity.nickname, "别人可能怎么叫她；留空就用名字")}
-{field("年龄", "age", identity.age, "设定年龄；只是人设，不影响功能")}{field("生日", "birthday", identity.birthday)}
-{field("性别", "gender", identity.gender)}{field("职业", "occupation", identity.occupation, "她对外的人设身份，例如「家里蹲」")}
-{field("所在地", "location", identity.location, "人设里的地点，会参与「她在家/在外面」这类叙事")}
-{area("背景故事", "background", identity.background)}
+<div class="card"><h3>Identity（只读，来自档案）</h3>
+<p class="hint">身份以人物档案 <code>config/character_bible.md</code> 为唯一权威，本页只展示编译结果，
+不能修改。每个字段后面标的是它在档案里的位置；要改身份请改档案后重启。</p>
+<label>名字 <span class="hint">Static Facts · 角色名</span></label><div>{esc(identity.name)}</div>
+<label>昵称 <span class="hint">Static Facts · 别名</span></label><div>{esc(identity.nickname)}</div>
+<label>年龄 <span class="hint">Static Facts · 年龄</span></label><div>{esc(identity.age)}</div>
+<label>生日 <span class="hint">Static Facts · 生日</span></label><div>{esc(identity.birthday)}</div>
+<label>性别 <span class="hint">Static Facts · 性别</span></label><div>{esc(identity.gender)}</div>
+<label>职业 <span class="hint">生活状态 + Livelihood · casual_income（推导）</span></label><div>{esc(identity.occupation)}</div>
+<label>所在地 <span class="hint">Static Facts · 居住</span></label><div>{esc(identity.location)}</div>
+<label>背景故事 <span class="hint">居住 + 生活状态 + 外貌（拼接）</span></label><div>{esc(identity.background)}</div>
+</div>
+
+<div class="card"><h3>人设补充（可编辑）</h3><form method="post" action="/character">
 {list_field("性格 traits", "traits", persona.personality.traits)}
 {list_field("喜欢", "likes", persona.personality.likes)}
 {list_field("不喜欢", "dislikes", persona.personality.dislikes)}
@@ -62,8 +73,9 @@ class IdentityRoutes(WebContext):
 {area("行为规则（每行一条）", "rules", chr(10).join(persona.behavior_rules.rules), 4)}
 {area("System Prompt（角色自由补充）", "system_prompt", persona.system_prompt, 6)}
 <p><button class="btn btn-primary">保存并热加载</button></p>
-<p class="hint">人设由人物档案 <code>config/character_bible.md</code> 编译；
-档案变化（或人设为空）时启动会自动同步到这里，手工修改后以页面为准。</p></form></div>
+<p class="hint">身份字段不在此提交：服务端会拒绝任何身份改动（<code>identity_readonly</code>）。
+人设由人物档案 <code>config/character_bible.md</code> 编译；档案变化（或人设为空）时启动会自动同步，
+此处的性格/风格/规则属于“人设补充”，以页面为准。</p></form></div>
 
 <div class="card"><h3>当前状态（narrative）</h3><form method="post" action="/character/state">
 {field("心情 mood", "mood", state["mood"])}{field("能量 energy (0-1)", "energy", str(state["energy"]))}
@@ -101,20 +113,9 @@ class IdentityRoutes(WebContext):
 
             return _re.split(r"[、,;\n]+", value)
 
+        # V35-04 D25 / Owner 2026-11-02：身份归档案所有，这张表单**不再提交 identity**，
+        # 服务端 `save_persona` 也会拒绝任何身份改动（identity_readonly）。
         data = {
-            "identity": {
-                k: str(form.get(k, "")).strip()
-                for k in (
-                    "name",
-                    "nickname",
-                    "age",
-                    "birthday",
-                    "gender",
-                    "occupation",
-                    "location",
-                    "background",
-                )
-            },
             "personality": {
                 "traits": split_list(str(form.get("traits", ""))),
                 "likes": split_list(str(form.get("likes", ""))),
@@ -293,6 +294,8 @@ class IdentityRoutes(WebContext):
 
     async def _sessions_page(self, request: web.Request) -> web.Response:
         session_id = request.query.get("id", "")
+        outcome = request.query.get("deleted_status", "")
+        deleted_id = request.query.get("deleted", "")
         sessions = await self._admin.list_sessions()
         rows = "".join(
             f"""<tr><td><a href="/sessions?id={esc(s["session_id"])}">{esc(s["session_id"])}</a></td>
@@ -302,21 +305,89 @@ class IdentityRoutes(WebContext):
         context_html = ""
         if session_id:
             context = await self._admin.session_context(session_id)
-            lines = "\n".join(f"[{c['role']}] {c['content']}" for c in context)
-            context_html = f"""<div class="card"><h3>Context: {esc(session_id)}</h3>
-<pre>{esc(lines)}</pre>
+            # R-24④：按**行 id**逐条删除（二次确认，请求与回执都不含正文）
+            message_rows = "".join(
+                f"""<tr><td class="muted">{c["id"]}</td><td>{esc(str(c["role"]))}</td>
+<td class="muted">{esc(format_ts(c["created_at"]))}</td>
+<td><pre class="muted">{esc(str(c["content"]))}</pre></td>
+<td><form method="post" action="/api/sessions/messages/delete"
+ onsubmit="return confirm('确认删除这一条消息？该条会同时从会话上下文、连续性记录与回放里消失。')">
+<input type="hidden" name="session_id" value="{esc(session_id)}">
+<input type="hidden" name="message_id" value="{c["id"]}">
+<input type="hidden" name="confirm" value="delete">
+<button class="danger">删除这条</button></form></td></tr>"""
+                for c in context
+            )
+            notice = ""
+            if outcome:
+                notice = (
+                    f"""<p class="muted" data-test="session-delete-result">删除结果：{esc(outcome)}"""
+                    + (f"，行 id {esc(deleted_id)}" if deleted_id else "")
+                    + "</p>"
+                )
+            context_html = f"""<div class="card"><h3>Context: {esc(session_id)}</h3>{notice}
+<table><tr><th>行 id</th><th>角色</th><th>时间</th><th>正文</th><th>操作</th></tr>
+{message_rows}</table>
 <form method="post" action="/api/sessions/clear"><input type="hidden" name="session_id" value="{esc(session_id)}">
 <button class="danger">清空该会话上下文</button></form></div>"""
         body = f"""<div class="card"><h3>Sessions ({len(sessions)})</h3>
 <table><tr><th>Session</th><th>Type</th><th>Messages</th><th>Last</th></tr>{rows}</table></div>{context_html}"""
         return web.Response(
-            text=layout("会话", "/sessions", body, subtitle="按会话隔离的短期上下文，可单独清空"),
+            text=layout(
+                "会话",
+                "/sessions",
+                body,
+                subtitle="按会话隔离的短期上下文，可单独清空；也可以按条删除某一条消息",
+            ),
             content_type="text/html",
         )
 
-    async def _api_session_clear(self, request: web.Request) -> web.Response:
+    async def _api_session_message_delete(self, request: web.Request) -> web.Response:
+        """R-24④：删一条消息。定位只认行 id，必须带二次确认。"""
         form = await request.post()
-        await self._admin.clear_session(str(form.get("session_id", "")))
+        session_id = str(form.get("session_id", "") or "")
+        raw_id = str(form.get("message_id", "") or "")
+        if str(form.get("confirm", "") or "") != "delete":
+            return web.Response(
+                text="删除单条消息需要二次确认（confirm=delete）",
+                status=400,
+                content_type="text/plain",
+                charset="utf-8",
+            )
+        record = await self._admin.delete_session_message(
+            session_id, raw_id, actor=str(form.get("actor", "") or "webui")
+        )
+        status = str(record.get("status", ""))
+        deleted = record.get("deleted_id") or ""
+        raise web.HTTPFound(
+            f"/sessions?id={quote(session_id)}&deleted_status={quote(status)}&deleted={quote(str(deleted))}"
+        )
+
+    async def _api_session_clear(self, request: web.Request) -> web.Response:
+        """旧表单：清空一个 QQ 侧会话。通道白名单之外的一律拒绝并说明该去哪。
+
+        整站只有一个 WebUI 账号，「归属」只能是「通道」：``private:`` / ``group:``
+        允许，本机第一方那段只走 ``POST /chat/first-party/clear``（会话 id 由服务端
+        按当前主人算）。旧页不再列出 ``local:*``，这里再拦一层（Chief 2026-11-26）。
+        """
+        form = await request.post()
+        session_id = str(form.get("session_id", ""))
+        if not is_qq_session(session_id):
+            return web.Response(
+                text="这一段对话不在「消息」里：本机那段请到「聊天」页里清空",
+                status=400,
+                content_type="text/plain",
+                charset="utf-8",
+            )
+        try:
+            await self._admin.clear_session(session_id)
+        except SessionChannelNotAllowed as exc:
+            return web.Response(
+                text=exc.message,
+                status=400,
+                content_type="text/plain",
+                charset="utf-8",
+            )
         raise web.HTTPFound("/sessions")
 
     def register_identity(self, app: web.Application) -> None:
@@ -332,3 +403,4 @@ class IdentityRoutes(WebContext):
         app.router.add_post("/groups/toggle", self._groups_toggle)
         app.router.add_get("/sessions", self._sessions_page)
         app.router.add_post("/api/sessions/clear", self._api_session_clear)
+        app.router.add_post("/api/sessions/messages/delete", self._api_session_message_delete)

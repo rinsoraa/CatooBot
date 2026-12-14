@@ -239,8 +239,8 @@ _CONDITIONAL = {
     "onebot.reconnect_max_seconds": ("onebot.gateway_enabled", "真实外部网关开启后生效"),
     "onebot.shutdown_timeout": ("onebot.gateway_enabled", "真实外部网关开启后生效"),
     "sandbox.social_space_map": ("onebot.gateway_enabled", "真实外部网关开启后生效"),
-    "media.expression_enabled": ("", "聊天插件加载后生效"),
-    "media.recognition_timeout_seconds": ("", "聊天插件加载后生效"),
+    "media.expression_enabled": ("media.enabled", "聊天插件加载后生效"),
+    "media.recognition_timeout_seconds": ("media.enabled", "聊天插件加载后生效"),
 }
 
 #: 保存即生效的键（ConfigAdminService.apply 的真实覆盖面，见 W1 矩阵 §3.3）
@@ -258,6 +258,10 @@ _HOT = (
     "character.timezone",
     "bot.name",
     "bot.debug",
+    # 身份绑定现在是热生效的：解析器、is_core_friend、日志遮盖与关系阶段名单
+    # 都读运行中配置（2026-11-25），再标「需要重启」就是提示与行为不一致。
+    "sandbox.core_friend_identities",
+    "sandbox.core_friend_ids",
 )
 _HOT_EXCEPT = ("memory.semantic.", "logging.watch", "logging.watchdog_")
 
@@ -330,7 +334,6 @@ _LABELS = {
     "shutdown_timeout_seconds": "关闭等待（秒）",
     "version": "前端版本（v1 / v0.8 回退）",
     "password_env": "密码环境变量名",
-    "database": "数据库",
     # ---------------------------------------------------------------- 角色 / 行为
     "behavior_rules": "行为规则",
     "identity": "基础身份",
@@ -471,7 +474,7 @@ _LABELS = {
     "recognition_timeout_seconds": "识别超时（秒）",
     "background_vision_enabled": "后台视觉扫描",
     "background_vision_max_per_hour": "后台视觉每小时上限",
-    "expression_enabled": "口癖学习",
+    "expression_enabled": "回复时附加表情",
     "learn_max_per_hour": "每小时最多学习",
     "min_occurrences": "最少出现次数",
     "min_speakers": "最少说话人数",
@@ -631,7 +634,6 @@ _NOTES: dict[str, str] = {
     "media.sticker_dir": "表情包库目录",
     # ------------------------------------------------------------ 角色 / 行为
     "character.timezone": "她的时区：作息、免打扰、深夜语气的判断基准",
-    "character.name": "角色名（旧字段，现以人物档案为准）",
     "character.system_prompt": "人设系统提示词（现由人物档案同步生成）",
     "character.identity": "基础身份（由人物档案生成，改档案即可）",
     "character.personality": "性格（由人物档案生成）",
@@ -794,14 +796,7 @@ _NOTES: dict[str, str] = {
     "media.analysis_version": "图像分析版本（改变分析口径时才动）",
     "media.background_vision_enabled": "后台扫描群图并理解内容",
     "media.background_vision_max_per_hour": "后台视觉每小时的调用上限",
-    "media.expression_enabled": "从对话里学习口癖/表达",
-    "media.min_occurrences": "一个说法至少出现几次才学习",
-    "media.min_speakers": "至少几个人用才学习",
-    "media.learn_max_per_hour": "每小时最多学习多少个表达",
-    "media.max_patterns_per_group": "每组最多保留多少表达",
-    "media.inject_max_items": "回复时最多注入几条口癖",
-    "media.inject_max_chars": "注入口癖的总字数上限",
-    "media.groups": "口癖分组定义",
+    "media.expression_enabled": "回复时自主附加表情/表情包（带冷却与单轮上限）",
     "tools.enabled": "工具能力总开关",
     "tools.decision_mode": "工具决策模式（规则/模型/混合）",
     "tools.candidate_tools": "进入候选的工具名单（留空=全部启用中的工具）",
@@ -819,7 +814,6 @@ _NOTES: dict[str, str] = {
     "agent.enabled": "任务代理总开关（多步任务与工具编排）",
     "agent.autonomy": "自主程度：越高越少请示",
     "agent.background": "允许在后台跑任务",
-    "agent.decision_model": "代理规划用的模型",
     "agent.max_observations_in_context": "代理上下文里最多几条观察",
     "agent.multi_step_markers": "出现这些词就按多步任务处理",
     "agent.pause_phrases": "聊天里让她暂停任务的说法",
@@ -1003,7 +997,103 @@ _NOTES: dict[str, str] = {
     "expression.inject_max_items": "回复时最多注入几条",
     "expression.inject_max_chars": "注入字数上限",
     "expression.groups": "口癖分组",
+    # ------------------------------------------------------------ 插件（V35-08）
+    "plugins.disabled": (
+        "被停用的插件 id 清单（只读标注：由插件管理接口单一路径维护，"
+        "不要在这里手动改，否则会绕过停用的完整流程）"
+    ),
 }
+
+
+_NOTES["onebot.text_baseline.enabled"] = (
+    "只允许指定范围的纯文本会话，不启动生活、媒体与工具能力；默认关闭"
+)
+_NOTES["onebot.text_baseline.audience_user_id"] = "纯文本模式允许对话的用户标识，留空不放行私聊"
+_NOTES["onebot.text_baseline.audience_group_id"] = "纯文本模式允许对话的群标识，留空不放行群聊"
+_NOTES["ai.model_registry_path"] = "受管模式的模型目录配置文件，本机路径不用于上传"
+_NOTES["media.remote_fetch_enabled"] = "是否允许从符合网络限制的来源下载媒体"
+_NOTES["media.allowed_hosts"] = "非空时仅允许列表中的主机；私网地址仍然禁止"
+_NOTES["media.allow_http"] = "开关媒体的 HTTP 下载；默认只允许 HTTPS"
+_NOTES["media.max_download_bytes"] = "单次普通媒体最多下载的字节数，超限拒绝"
+_NOTES["media.max_video_download_bytes"] = "单次视频最多下载的字节数，超限拒绝"
+_NOTES["media.allowed_content_types"] = "只接收属于列表中的媒体类型"
+_NOTES["media.max_redirects"] = "限制下载跟随的跳转，每一跳仍需通过来源检查"
+_NOTES["media.remote_media_memory_trusted"] = "是否允许已验证的远程媒体分析参与写入记忆"
+_NOTES["media.link_enabled"] = "是否读取当前消息里选择的网页链接"
+_NOTES["media.link_allowed_hosts"] = "限制读取网页的来源；不解除私网与其他网络约束"
+_NOTES["media.link_max_bytes"] = "单个网页传输内容的字节数上限"
+_NOTES["media.link_max_chars"] = "每页交给对话的文字字符数上限"
+_NOTES["media.link_max_redirects"] = "限制网页跳转次数，跳转目标也要重新验证"
+_NOTES["media.link_timeout_seconds"] = "网页读取可等待的最长时间（秒）"
+_NOTES["conversation.d2.enabled"] = "是否启用角色对话的观察、参与和合并机制"
+_NOTES["conversation.d2.private_observe_ms"] = "私聊合并前等待追加消息的时间（毫秒）"
+_NOTES["conversation.d2.private_max_wait_ms"] = "限制连续追加时整轮可以等待多久（毫秒）"
+_NOTES["conversation.d2.address_aliases"] = "用于判断消息是否在喊罐头的称呼"
+_NOTES["conversation.d2.interest_topics"] = "按主题设置用于观察群聊的关键词"
+_NOTES["conversation.d2.active_seconds"] = "一次互动后的活跃话题保留时间（秒）"
+_NOTES["conversation.d2.cooling_seconds"] = "离开活跃话题后等待重新参与的时间（秒）"
+_NOTES["conversation.d2.group_cooldown_seconds"] = "同群自动参与之间的最短间隔（秒）"
+_NOTES["conversation.d2.group_window_seconds"] = "计算群聊发言预算的时间范围（秒）"
+_NOTES["conversation.d2.group_budget"] = "预算窗口内允许的自动参与次数"
+_NOTES["conversation.d2.topic_probability"] = "在条件满足时选择主动接话的概率"
+_NOTES["conversation.d2.context_limit"] = "一轮群聊可引用近期讨论的最多条数"
+_NOTES["conversation.d2.delivery_max_receipts"] = "限制保存的去重回执数量，避免无界增长"
+_NOTES["conversation.d2.role_context_enabled"] = "是否按会话身份组织角色状态与可见信息"
+_NOTES["conversation.d2.style_samples[i].id"] = "便于引用和审查该条语气示例"
+_NOTES["conversation.d2.style_samples[i].scene"] = "指定这条语气示例适用的对话场景"
+_NOTES["conversation.d2.style_samples[i].terms"] = "帮助在相关对话中选择该示例"
+_NOTES["conversation.d2.style_samples[i].text"] = "只提供语气样本，不作为真实经历"
+_NOTES["conversation.d2.style_samples[i].length_hint"] = "提示该语气示例适合的回复长度"
+_NOTES["sandbox.restore_scan_limit"] = "沙盒恢复时最多检查多少份近期快照"
+_NOTES["sandbox.reseed_on_unreadable_snapshot"] = "仅用于经人工确认的维护；默认拒绝以保护旧世界"
+_NOTES["plugins.import_max_bytes"] = "导入包允许处理的文件总大小上限"
+_NOTES["plugins.import_max_file_bytes"] = "导入时允许读取的单个文件大小上限"
+_NOTES["plugins.import_max_entries"] = "导入包里允许检查的最大条目数量"
+_NOTES["plugins.import_allowed_roots"] = "额外允许从哪些本机目录选择插件"
+_NOTES["plugins.data_root"] = "插件各自的本机数据目录的存放位置"
+_LABELS.setdefault("enabled", "纯文本接入模式")
+_LABELS.setdefault("audience_user_id", "限定 QQ 用户")
+_LABELS.setdefault("audience_group_id", "限定 QQ 群")
+_LABELS.setdefault("model_registry_path", "模型注册表路径")
+_LABELS.setdefault("remote_fetch_enabled", "外部媒体读取")
+_LABELS.setdefault("allowed_hosts", "媒体来源主机")
+_LABELS.setdefault("allow_http", "允许明文媒体链接")
+_LABELS.setdefault("max_download_bytes", "媒体下载字节上限")
+_LABELS.setdefault("max_video_download_bytes", "视频下载字节上限")
+_LABELS.setdefault("allowed_content_types", "允许的媒体类型")
+_LABELS.setdefault("max_redirects", "媒体最大跳转次数")
+_LABELS.setdefault("remote_media_memory_trusted", "可信远程媒体记忆")
+_LABELS.setdefault("link_enabled", "聊天链接读取")
+_LABELS.setdefault("link_allowed_hosts", "网页来源主机")
+_LABELS.setdefault("link_max_bytes", "网页下载字节上限")
+_LABELS.setdefault("link_max_chars", "网页提取文字上限")
+_LABELS.setdefault("link_max_redirects", "网页最大跳转次数")
+_LABELS.setdefault("link_timeout_seconds", "网页读取超时")
+_LABELS.setdefault("private_observe_ms", "私聊观察时长")
+_LABELS.setdefault("private_max_wait_ms", "私聊最久等待")
+_LABELS.setdefault("address_aliases", "唤起称呼")
+_LABELS.setdefault("interest_topics", "感兴趣话题")
+_LABELS.setdefault("active_seconds", "话题活跃时长")
+_LABELS.setdefault("cooling_seconds", "话题冷却时长")
+_LABELS.setdefault("group_cooldown_seconds", "群聊发言冷却")
+_LABELS.setdefault("group_window_seconds", "群聊预算窗口")
+_LABELS.setdefault("group_budget", "群聊发言预算")
+_LABELS.setdefault("topic_probability", "话题参与概率")
+_LABELS.setdefault("context_limit", "话题引用条数")
+_LABELS.setdefault("delivery_max_receipts", "发送回执容量")
+_LABELS.setdefault("role_context_enabled", "按角色组装上下文")
+_LABELS.setdefault("id", "示例标识")
+_LABELS.setdefault("scene", "示例场景")
+_LABELS.setdefault("terms", "示例匹配词")
+_LABELS.setdefault("text", "示例正文")
+_LABELS.setdefault("length_hint", "示例回复长度")
+_LABELS.setdefault("restore_scan_limit", "快照回查数量")
+_LABELS.setdefault("reseed_on_unreadable_snapshot", "快照不可读时允许新建世界")
+_LABELS.setdefault("import_max_bytes", "插件导入总字节数")
+_LABELS.setdefault("import_max_file_bytes", "插件单文件字节数")
+_LABELS.setdefault("import_max_entries", "插件导入文件数")
+_LABELS.setdefault("import_allowed_roots", "插件导入目录范围")
+_LABELS.setdefault("data_root", "插件数据目录")
 
 
 def _note(key: str, leaf: str) -> str:
@@ -1057,6 +1147,7 @@ _SECTION_LABELS: dict[str, str] = {
     "sandbox.core_friend_relationship": "核心好友初始关系",
     "media": "媒体与表情",
     "expression": "表达（口癖）",
+    "plugins": "插件（V35-08）",
     "tools": "工具能力",
     "tools.rate_limit": "工具速率限制",
     "tools.permissions": "工具权限",
@@ -1068,6 +1159,9 @@ _SECTION_LABELS: dict[str, str] = {
     "agent.evaluator": "任务评估",
     "agent.planner": "任务规划",
     "continuity": "连续性",
+    "onebot.text_baseline": "纯文本接入",
+    "conversation.d2": "会话调度",
+    "conversation.d2.style_samples[i]": "语气示例",
     "conversation.debounce": "消息合并",
     "world": "角色世界（世界时钟 · 活动）",
     "world.activity": "世界活动（Activity Episode · Phase 6A）",
@@ -1105,6 +1199,13 @@ def _section_of(key: str) -> str:
 
 def _section_label(section: str) -> str:
     return _SECTION_LABELS.get(section, section)
+
+
+#: Keys that are annotated (readability contract) but deliberately hidden from
+#: the settings page: they have exactly one writer elsewhere. ``plugins.disabled``
+#: is written only by ``PluginManager`` (which runs the full stop sequence), so
+#: making it editable here would be a second entry point that skips it.
+_MANAGED_ELSEWHERE: frozenset[str] = frozenset({"plugins.disabled"})
 
 
 @dataclass(frozen=True)
@@ -1290,7 +1391,7 @@ def _walk(model: type[BaseModel], prefix: str, out: list[ConfigField]) -> None:
                 restart_required=not _hot(key),
                 usage_status=_usage_status(key),
                 sensitive=_sensitive(key),
-                hidden=key in _UNUSED or key in _LEGACY,
+                hidden=key in _UNUSED or key in _LEGACY or key in _MANAGED_ELSEWHERE,
                 section=section,
                 section_label=_section_label(section),
             )
@@ -1358,7 +1459,7 @@ def _env_layer() -> dict[str, Any]:
     from app.config.settings import _ENV_OVERRIDES  # noqa: PLC0415 - internal map, read-only
 
     layer: dict[str, Any] = {}
-    for env_name, (section, key) in _ENV_OVERRIDES.items():
+    for env_name, (section, key, _kind) in _ENV_OVERRIDES.items():
         if env_name in os.environ:
             layer[f"{section}.{key}"] = os.environ[env_name]
     return layer

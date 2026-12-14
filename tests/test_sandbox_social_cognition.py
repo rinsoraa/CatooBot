@@ -49,7 +49,11 @@ async def promise(runtime, qq: str, hint: str, *, activity: str = "gaming"):  # 
             timestamp=runtime._clock(),  # noqa: SLF001
             significance=InteractionSignificance.meaningful,
             external_ids={"qq": qq},
-            metadata={"time_hint": hint, "target_activity": activity},
+            metadata={
+                "time_hint": hint,
+                "target_activity": activity,
+                "audience": {"kind": "private", "user_id": qq},
+            },
         )
     )
     return runtime.commitments.open()[-1]
@@ -88,7 +92,9 @@ async def shared_session(  # type: ignore[no-untyped-def]
 
 
 async def situation_of(runtime, qq: str, *, query: str = ""):  # type: ignore[no-untyped-def]
-    context = await runtime.cognitive_context(query=query, relationship_target=qq)
+    context = await runtime.cognitive_context(
+        query=query, relationship_target=qq, audience={"kind": "private", "user_id": str(qq)}
+    )
     return context, context.as_prompt_payload()
 
 
@@ -340,8 +346,16 @@ class TestReadOnlyAndBounds:
                 "mutations": len(runtime.mutations.recent(limit=200)),
                 "action": runtime.current_action,
             }
-            await runtime.cognitive_context(query="gaming", relationship_target="9511")
-            await runtime.cognitive_context(query="gaming", relationship_target="9511")
+            await runtime.cognitive_context(
+                query="gaming",
+                relationship_target="9511",
+                audience={"kind": "private", "user_id": "9511"},
+            )
+            await runtime.cognitive_context(
+                query="gaming",
+                relationship_target="9511",
+                audience={"kind": "private", "user_id": "9511"},
+            )
             after = {
                 "world": runtime.world_revision,
                 "cognitive": runtime.cognitive_revision,
@@ -369,10 +383,18 @@ class TestReadOnlyAndBounds:
             await promise(runtime, "9512", "今晚一起打游戏")
             await shared_session(runtime, "9512", instance_id="act_det")
             first = (
-                await runtime.cognitive_context(query="gaming", relationship_target="9512")
+                await runtime.cognitive_context(
+                    query="gaming",
+                    relationship_target="9512",
+                    audience={"kind": "private", "user_id": "9512"},
+                )
             ).as_prompt_payload()
             second = (
-                await runtime.cognitive_context(query="gaming", relationship_target="9512")
+                await runtime.cognitive_context(
+                    query="gaming",
+                    relationship_target="9512",
+                    audience={"kind": "private", "user_id": "9512"},
+                )
             ).as_prompt_payload()
             assert first["social_situation"] == second["social_situation"]
             assert [row["memory_id"] for row in first["memories"]] == [

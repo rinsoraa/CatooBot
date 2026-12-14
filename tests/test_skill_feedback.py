@@ -603,11 +603,24 @@ class TestEvidenceProjectionConsistency:
     async def test_v35_to_v36_upgrade_repairs_payloads(self, tmp_path: Path) -> None:
         """迁移 36：把历史证据的 payload.skill_id 按列回填，保留所有既有字段与非技能数据。"""
 
-        url = f"sqlite:///{tmp_path / 'upgrade36.db'}"
-        database = Database(DatabaseConfig(url=url))
-        await database.connect()
+        import sqlite3
+
+        from app.database.database import _MIGRATIONS
+
+        path = tmp_path / "upgrade36.db"
+        url = f"sqlite:///{path}"
+        database = sqlite3.connect(path)
+        database.execute(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, "
+            "name TEXT, applied_at INTEGER)"
+        )
+        for migration, name, script in _MIGRATIONS:
+            if migration > 35:
+                break
+            database.executescript(script)
+            database.execute("INSERT INTO schema_migrations VALUES (?, ?, 0)", (migration, name))
         # 造一条"列有值、payload 没有"的历史证据（7E.1 的写入缺陷形态）
-        await database.execute(
+        database.execute(
             "INSERT INTO procedural_skills (skill_id, fingerprint, status, character_id,"
             " server_id, subject_key, created_at, updated_at, payload) VALUES"
             " ('SK-1', 'fp-1', 'ACTIVE', 'c', 's', 'subj', 1, 1, '{\"skill_id\": \"SK-1\"}')"
@@ -622,31 +635,30 @@ class TestEvidenceProjectionConsistency:
                 "reason_code": "QUALIFIED",
             }
         )
-        await database.execute(
+        database.execute(
             "INSERT INTO procedural_skill_evidence (evidence_id, skill_id, subject_key, task_id,"
             " verdict, created_at, payload) VALUES ('EV-old', 'SK-1', 'subj', 'task-old',"
             " 'POSITIVE', 5, ?)",
             (stale_payload,),
         )
         unattached = json.dumps({"evidence_id": "EV-amb", "skill_id": "", "verdict": "AMBIGUOUS"})
-        await database.execute(
+        database.execute(
             "INSERT INTO procedural_skill_evidence (evidence_id, skill_id, subject_key, task_id,"
             " verdict, created_at, payload) VALUES ('EV-amb', '', 'subj2', 'task-amb',"
             " 'AMBIGUOUS', 6, ?)",
             (unattached,),
         )
-        await database.execute(
+        database.execute(
             "INSERT INTO memories (scope_key, category, content, content_hash, created_at,"
             " updated_at) VALUES ('character:x', 'fact', '既有数据', 'h1', 1, 1)"
         )
-        # 退化成 v35：删掉迁移记录，让 36 重跑
-        await database.execute("DELETE FROM schema_migrations WHERE version >= 36")
-        await database.close()
+        database.commit()
+        database.close()
 
         upgraded = Database(DatabaseConfig(url=url))
         await upgraded.connect()
         version = await upgraded.fetchone("SELECT MAX(version) AS v FROM schema_migrations")
-        assert int((version or {}).get("v") or 0) == 36
+        assert int((version or {}).get("v") or 0) == 39
         row = await upgraded.fetchone(
             "SELECT skill_id, payload, verdict, reason_code, task_id, created_at"
             " FROM procedural_skill_evidence WHERE evidence_id = 'EV-old'"
@@ -670,7 +682,7 @@ class TestEvidenceProjectionConsistency:
         again = Database(DatabaseConfig(url=url))
         await again.connect()
         version = await again.fetchone("SELECT MAX(version) AS v FROM schema_migrations")
-        assert int((version or {}).get("v") or 0) == 36
+        assert int((version or {}).get("v") or 0) == 39
         row = await again.fetchone(
             "SELECT skill_id, payload FROM procedural_skill_evidence WHERE evidence_id = 'EV-old'"
         )

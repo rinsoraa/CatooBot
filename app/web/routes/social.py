@@ -106,6 +106,15 @@ class SocialRoutes(WebContext):
     async def _social_replay(self, request: web.Request) -> web.Response:
         form = await request.post()
         group_id = str(form.get("group", ""))
+        monitor = getattr(getattr(self._bot, "social", None), "monitor", None)
+        # R-24：失效没做成时，回放必须拒绝展示，而不是把旧文本当成还在。
+        if monitor is not None and monitor.replay_pending(group_id):
+            return web.Response(
+                status=409,
+                text="该群有一次删除失效未完成，回放已停用；请重试删除或重启后再看。",
+                content_type="text/plain",
+                charset="utf-8",
+            )
         raise web.HTTPFound(f"/social/simulator?group={quote(group_id)}")
 
     async def _social_policy_page(self, request: web.Request) -> web.Response:

@@ -31,6 +31,10 @@ dev = [
     "mypy>=1.10",
     "types-PyYAML",
 ]
+# 视频抽帧是可选下载组件（V35-05 片 3）：缺失时生产降级为仅元信息、不崩。
+video = [
+    "imageio-ffmpeg>=0.5",
+]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

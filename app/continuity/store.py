@@ -132,7 +132,9 @@ class ContinuityStore:
         except Exception:  # noqa: BLE001
             self._log.exception("[Continuity] failed to save open loop")
 
-    async def open_loops(self, *, include_closed: bool = False) -> list[OpenLoop]:
+    async def open_loops(
+        self, *, include_closed: bool = False, read_only: bool = False
+    ) -> list[OpenLoop]:
         if self._db is None:
             return []
         now = int(self._clock())
@@ -163,7 +165,8 @@ class ContinuityStore:
                 continue
             if loop.status == OpenLoopStatus.open and loop.expires_at and loop.expires_at < now:
                 loop.status = OpenLoopStatus.expired
-                await self.save_open_loop(loop)
+                if not read_only:
+                    await self.save_open_loop(loop)
             if include_closed or loop.status == OpenLoopStatus.open:
                 loops.append(loop)
         return loops
@@ -350,9 +353,9 @@ class ContinuityStore:
 
     # ------------------------------------------------------------------- turns
 
-    async def save_turn(self, turn: Any) -> None:
+    async def save_turn(self, turn: Any) -> bool | None:
         if self._db is None:
-            return
+            return None
         try:
             await self._db.execute(
                 """INSERT INTO conversation_turns (turn_id, generation_id, session_id, user_id,
@@ -378,6 +381,8 @@ class ContinuityStore:
             )
         except Exception:  # noqa: BLE001
             self._log.exception("[Continuity] failed to save turn")
+            return False
+        return True
 
     # ------------------------------------------------------------- shared state
 

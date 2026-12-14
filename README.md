@@ -142,6 +142,20 @@ CatooBot 是 WebSocket **Server**，启动后等待 NapCat 连入；NapCat 没�
 ## 使用
 
 ### 首次运行前构建 WebUI
+ 
+传统 WebUI（`webui/`）与桌面界面（`webui_app/`）可分别构建。从源码启动 Core 后，
+桌面界面入口为 `/app/`；构建界面不等于生成 Windows 安装包。
+
+如需构建桌面界面，请使用 Node.js 22，按锁文件安装依赖：
+
+```bash
+cd webui_app
+npm ci --no-audit --no-fund
+npm run typecheck
+npm run build
+cd ..
+```
+
 
 公开仓库只保存前端源码，不提交生成的 `webui/dist/`。本地源码运行前，
 请使用 Node.js 22 按锁文件构建一次（更新前端源码后也需重建）：
@@ -169,7 +183,7 @@ QQ 用户永远看不到。
 - **WebUI**：浏览器打开 `http://127.0.0.1:8500`（账号密码见下方配置），
   是唯一管理入口：配置热编辑、记忆检索与修正、群聊参与开关、沙盒状态与回放、
   表情包库、工具与 Agent 运行记录、模型连通性测试等。
-- **测试**：`pytest`（729 个测试；无需真实 QQ 或真实模型，全部用模拟器）。
+- **测试**：`pytest`（常规回归不需要真实 QQ 或付费模型）。
 
 ## 配置
 

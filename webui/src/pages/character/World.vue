@@ -438,6 +438,10 @@ interface ControlMeta {
   detail: string
   confirmText: string
   danger: boolean
+  /** D26：常态置灰。只有真正可执行的路径才允许为 false。 */
+  disabled?: boolean
+  /** D26：置灰的**原因与正确做法**。用户看到的必须是话，不是原因码。 */
+  note?: string
 }
 
 const CONTROL_META: Record<ControlAction, ControlMeta> = {
@@ -460,10 +464,18 @@ const CONTROL_META: Record<ControlAction, ControlMeta> = {
   reset: {
     label: '重置',
     title: '重置世界',
-    message: '确定重置沙盒世界吗？',
-    detail: '重置不可撤销：世界回到初始种子状态，运行中的动作与进度都会丢失。',
+    message: '当前版本不支持在线重置。',
+    detail: '在线重置必然会被拒绝：库里有真实数据时，无法确认没有其它写入者。',
     confirmText: '重置',
     danger: true,
+    // D26（Life §13）：常态 = 置灰 + 可读说明；唯一成功路径是 Bot 停止后的离线维护进程。
+    disabled: true,
+    note:
+      '为什么会灰：在线状态下无法确认没有别的写入者，所以重置一定失败，数据一个字节都不会动。' +
+      '正确做法：停止 Bot → 离线入口会先强制备份整库并校验 sha256 → 再把 catoobot.db / -wal / ' +
+      '-shm 三件整体移到 reset-<时间戳>/ → 下次启动在空库上自动初始化。' +
+      '执行：python -m app.maintenance.reset --offline-maintenance（先加 --print-token 取确认串）；' +
+      '回滚就是把备份文件移回来。',
   },
   reinitialize: {
     label: '重新初始化',
@@ -482,6 +494,8 @@ const controlError = ref('')
 
 function askControl(control: ControlAction): void {
   controlError.value = ''
+  // D26：置灰的操作连确认框都不弹 —— 否则用户会以为什么都没发生的失败是故障。
+  if (CONTROL_META[control].disabled === true) return
   pending.value = control
 }
 
@@ -1397,11 +1411,21 @@ function previewMoodText(): string {
             class="cb-world__control"
             :class="{ 'cb-world__control--danger': CONTROL_META[control].danger }"
             :data-test="`world-control-${control}`"
+            :disabled="CONTROL_META[control].disabled === true"
             @click="askControl(control)"
           >
             {{ CONTROL_META[control].label }}
           </button>
         </div>
+        <p
+          v-for="control in CONTROL_ACTIONS"
+          v-show="CONTROL_META[control].disabled === true"
+          :key="`note-${control}`"
+          class="cb-caption cb-world__control-note"
+          :data-test="`world-control-note-${control}`"
+        >
+          {{ CONTROL_META[control].note }}
+        </p>
         <p v-if="controlError" class="cb-world__control-error" data-test="world-control-error" role="alert">
           {{ controlError }}
         </p>

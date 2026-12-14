@@ -8,6 +8,16 @@ from app.expression.learner import ExpressionLearner
 from app.expression.store import ExpressionStore
 
 
+class _CountingMetrics:
+    """Minimal metrics sink so tests can assert the rejection counters."""
+
+    def __init__(self) -> None:
+        self.counts: dict[str, int] = {}
+
+    def inc(self, name: str, n: int = 1) -> None:
+        self.counts[name] = self.counts.get(name, 0) + n
+
+
 async def make_store(tmp_path, **overrides):  # type: ignore[no-untyped-def]
     from app.config.settings import DatabaseConfig
     from app.database.database import Database
@@ -212,6 +222,41 @@ class TestExpressionLearner:
         finally:
             await database.close()
 
+    async def test_rejects_persona_judgement_phrases_and_counts(self, tmp_path) -> None:
+        """开闸前置 A：含句级判断标记（我觉得/应该/因为/所以）的观点句拒学并计数。"""
+        store, database, config = await make_store(tmp_path)
+        metrics = _CountingMetrics()
+        learner = ExpressionLearner(store, config, metrics=metrics)
+        try:
+            cases = ["我觉得这个很好", "应该这样做", "因为所以"]
+            for text in cases:
+                results = await learner.learn_message(
+                    group_id="1", user_id="a", message_id=f"m-{text}", text=text
+                )
+                assert results and all(reason != "learned" for _, reason in results), (
+                    text,
+                    results,
+                )
+            assert metrics.counts.get("expressions_rejected_persona") == len(cases)
+            assert await store.list_patterns("group:1") == []
+        finally:
+            await database.close()
+
+    async def test_persona_gate_does_not_eat_ordinary_phrases(self, tmp_path) -> None:
+        """回归守卫：persona 门槛不得误伤普通口癖。"""
+        store, database, config = await make_store(tmp_path)
+        metrics = _CountingMetrics()
+        learner = ExpressionLearner(store, config, metrics=metrics)
+        try:
+            results = await learner.learn_message(
+                group_id="1", user_id="a", message_id="m1", text="有一说一，这个真的绝了"
+            )
+            assert ("有一说一", "learned") in results
+            assert ("这个真的绝了", "learned") in results
+            assert metrics.counts.get("expressions_rejected_persona", 0) == 0
+        finally:
+            await database.close()
+
 
 class TestExpressionContext:
     async def test_injection_respects_budget_and_format(self, tmp_path) -> None:
@@ -254,5 +299,29 @@ class TestExpressionContext:
             )
             block, _ids = await expression_context(store, config, "1")
             assert block == ""
+        finally:
+            await database.close()
+
+    async def test_disabled_config_injects_nothing_after_close(self, tmp_path) -> None:
+        """I 项：开→关后 0 注入——开关关闭时，即使库里有过门槛的口癖，注入面也必须是 0。"""
+        store, database, config = await make_store(tmp_path)
+        try:
+            for user in ("a", "b"):
+                await store.learn(
+                    scope_key="group:1",
+                    pattern="有一说一",
+                    kind="word",
+                    user_id=user,
+                    message_id=f"m-{user}",
+                    text="有一说一",
+                    now=1,
+                )
+            # 开（enabled=True）：注入发生
+            block_on, ids_on = await expression_context(store, config, "1")
+            assert block_on != "" and ids_on, "开启时应该注入（有过门槛的口癖）"
+            # 关（enabled=False）：0 注入
+            disabled = ExpressionConfig(enabled=False)
+            block_off, ids_off = await expression_context(store, disabled, "1")
+            assert block_off == "" and ids_off == [], "关闭后注入面必须为 0"
         finally:
             await database.close()

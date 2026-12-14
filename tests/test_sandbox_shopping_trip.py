@@ -51,7 +51,17 @@ def stops_of(runtime):  # type: ignore[no-untyped-def]
 
 
 def moves(runtime):  # type: ignore[no-untyped-def]
-    return [event.target_entity_id for event in runtime.events.of_type(ET.ENTITY_MOVED)]
+    """Where she actually went — the doorway hop is a walk detail, not a stop.
+
+    V35-04 G8：出门/进门必经玄关（`door 门（玄关）：外出必经`），所以每次跨过家门都会多一条
+    `entrance` 移动。这些用例断言的是**行程的停靠点**，所以把玄关那一跳折掉；玄关本身由
+    `tests/test_v35_04_doorway_world_line.py` 单独断言，两处不互相顶替。
+    """
+    return [
+        event.target_entity_id
+        for event in runtime.events.of_type(ET.ENTITY_MOVED)
+        if event.target_entity_id != "entrance"
+    ]
 
 
 async def start_trip(  # type: ignore[no-untyped-def]

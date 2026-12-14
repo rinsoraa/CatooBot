@@ -462,7 +462,7 @@ class TestOutbound:
             await runtime.shutdown()
             await db.close()
 
-    async def test_a_transient_send_failure_is_retried(self, tmp_path) -> None:  # type: ignore[no-untyped-def]
+    async def test_an_uncertain_send_failure_is_never_retried(self, tmp_path) -> None:  # type: ignore[no-untyped-def]
         db = await make_db(tmp_path)
         clock = Clock()
         engine, _provider = make_engine([proposal(text="重试后送达")])
@@ -472,9 +472,13 @@ class TestOutbound:
             transport.fail_next_send(2)
             await transport.receive(qq_message(user_id="22003", text="在吗"))
             await settle(gateway, rounds=40)
-            assert len(transport.sent_messages) == 1
-            assert transport.send_attempts == 3  # two failures, then success
-            assert runtime.events.last(ET.OUTBOUND_RESPONSE_SENT) is not None
+            assert len(transport.sent_messages) == 0
+            assert transport.send_attempts == 1  # submission outcome is unknown, not retryable
+            assert runtime.events.last(ET.OUTBOUND_RESPONSE_SENT) is None
+            assert (
+                runtime.events.last(ET.OUTBOUND_RESPONSE_FAILED).payload["delivery_status"]
+                == "unknown"
+            )
         finally:
             await gateway.stop()
             await runtime.shutdown()
@@ -490,9 +494,9 @@ class TestOutbound:
             transport.fail_next_send(99)
             await transport.receive(qq_message(user_id="22004", text="在吗"))
             await settle(gateway, rounds=60)
-            assert transport.send_attempts == 3  # the first try plus two retries
+            assert transport.send_attempts == 1  # old retry config cannot override B2 UNKNOWN
             failed = runtime.events.last(ET.OUTBOUND_RESPONSE_FAILED)
-            assert failed is not None and failed.payload["delivery_status"] == "failed"
+            assert failed is not None and failed.payload["delivery_status"] == "unknown"
             assert gateway.failed == 1
             assert runtime.events.last(ET.OUTBOUND_RESPONSE_SENT) is None
         finally:
@@ -765,9 +769,9 @@ class _FakeServer:
     def set_event_handler(self, handler):  # type: ignore[no-untyped-def]
         self.handlers.append(handler)
 
-    async def call_api(self, action, params):  # type: ignore[no-untyped-def]
+    async def call_api(self, action, params=None, timeout=None):  # type: ignore[no-untyped-def]
         self.calls.append((action, dict(params)))
-        return {"status": "ok", "retcode": 0, "data": {"message_id": 1}}
+        return {"message_id": 1}  # OneBot call_api returns normalized response DATA
 
 
 class TestServerTransport:

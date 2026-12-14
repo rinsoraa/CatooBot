@@ -137,6 +137,15 @@ class WebServer(
         self.register_agent(app)
         # WebUI v1.0 (W2): JSON API under /api/v1, alongside the SSR pages.
         self.register_v1(app)
+
+        # The Windows desktop shell requests graceful stop over the authenticated Web API.
+        lifecycle = getattr(self._bot, "lifecycle", None)
+        if lifecycle is not None:
+            from app.web.routes.desktop_control import register_desktop_routes
+
+            # ``bot`` is what makes /desktop/chat one real Core conversation turn
+            # instead of a mock; the shutdown route only needs the lifecycle.
+            register_desktop_routes(app, lifecycle=lifecycle, bot=self._bot)
         # WebUI v1.0 (W3): SPA hosting + /legacy + the catch-all. Registered
         # last on purpose so it never shadows a real route.
         self.register_spa(app)
@@ -167,7 +176,15 @@ class WebServer(
         # view can never mount. These paths serve only the built static shell —
         # they contain no data and are the same files /login already returns
         # to anonymous visitors.
-        if path.startswith("/assets/") or path == "/favicon.ico":
+        if (
+            path.startswith("/assets/")
+            or path == "/favicon.ico"
+            or path == "/app"
+            or path.startswith("/app/")
+        ):
+            # `/app/*` is the desktop-only SPA static shell (index.html + bundle),
+            # same as the legacy `/assets/*`: no data, must load before login so
+            # its auto-login / login form can mount. `/api/*` stays fully authed.
             return await handler(request)
         # Minecraft Bridge 回调（Phase 1）：来自本机 runtime 进程的服务间调用，
         # 用共享密钥做 Bearer 认证而不是浏览器会话；token 由 WebUI 的

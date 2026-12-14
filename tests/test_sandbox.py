@@ -104,7 +104,10 @@ class TestBible:
         assert bible.coverage["rules"] >= 20
         assert bible.coverage["runtime"] >= 20
         assert bible.unresolved == []
-        assert any("formal_employment" in line for line in bible.conflicts)
+        # V35-02: a documented semantic merge is *not* a conflict any more —
+        # it is reported in ``merges`` so reports cannot read it as an open clash.
+        assert any("formal_employment" in line for line in bible.merges)
+        assert all("formal_employment" not in line for line in bible.conflicts)
 
 
 # -------------------------------------------------------------------- seed

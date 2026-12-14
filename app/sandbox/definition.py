@@ -18,7 +18,12 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from app.sandbox.action_templates import ACTION_TEMPLATES, map_spaces
+from app.sandbox.action_templates import (
+    ACTION_TEMPLATES,
+    CONVENTIONAL_MODES,
+    map_spaces,
+    validate_template_modes,
+)
 from app.sandbox.bible import CharacterBible
 
 
@@ -133,14 +138,10 @@ class SpeechCalibration(BaseModel):
     prose: str = ""
 
 
-#: system-level conventional mode ids that action templates may reference
-CONVENTIONAL_MODES: dict[str, dict[str, Any]] = {
-    "home": {"priority": 10, "default": True},
-    "outdoor": {"priority": 20},
-    "gaming": {"priority": 30},
-    "online_social": {"priority": 40},
-    "deep_night": {"priority": 30},
-}
+#: system-level conventional mode ids that action templates may reference.
+#: Re-exported from the catalogue module (single source of truth): the mode
+#: binding check needs it, and ``definition`` is the public import site.
+CONVENTIONAL_MODES = CONVENTIONAL_MODES
 
 #: system-level anchors: bible phrases → conventional action-ownership keys.
 #: Generic semantics (games/sweets/pet/chore), never a character name.
@@ -262,7 +263,9 @@ class CharacterDefinition(BaseModel):
     source_version: str = ""
     source_hash: str = ""
     identity: IdentityDefinition = Field(default_factory=IdentityDefinition)
-    appearance: list[str] = Field(default_factory=list)
+    #: N1 (V35-02): ``CharacterDefinition.appearance`` was a duplicate of the
+    #: identity's own appearance with **no read point** anywhere; removed so the
+    #: contract carries one appearance, in ``IdentityDefinition``.
     personality: PersonalityDefinition = Field(default_factory=PersonalityDefinition)
     values: list[str] = Field(default_factory=list)
     preferences: dict[str, list[str]] = Field(default_factory=dict)
@@ -284,10 +287,15 @@ class CharacterDefinition(BaseModel):
     world_rules: list[str] = Field(default_factory=list)
     anchors: dict[str, str] = Field(default_factory=dict)
     unresolved: list[str] = Field(default_factory=list)
+    #: V35-02: catalogue↔bible mode binding proof (``used``/``unused`` ids)
+    mode_binding: dict[str, list[str] | str] = Field(default_factory=dict)
 
     @classmethod
     def from_bible(cls, bible: CharacterBible) -> CharacterDefinition:
         """Compile the parsed bible into the runtime contract (§6/§7)."""
+        # V35-02: the action catalogue is bound to the bible's mode ids here, so a
+        # renamed/removed mode is a loud break instead of silently unownable actions.
+        mode_binding = validate_template_modes(bible.modes)
         definition = cls(
             source_version=bible.version,
             source_hash=bible.source_hash,
@@ -300,16 +308,18 @@ class CharacterDefinition(BaseModel):
             anchors=_extract_anchors(bible),
             unresolved=list(bible.unresolved),
         )
-        definition.appearance = [bible.facts["外貌"]] if bible.facts.get("外貌") else []
+        definition.mode_binding = mode_binding
         # Personality: the bible has no dedicated section — derive from values
         # prose and mode styles; missing entries are recorded, never invented.
         traits: list[str] = []
         for value in bible.values:
-            for separator in ("：", ":"):
-                if separator in value:
-                    traits.append(value.split(separator)[0].strip())
-                    break
-        definition.personality.traits = traits[:8]
+            # V35-02: keep the whole stance, not just the "对XX" head. Dropping the
+            # part after the colon was exactly what demoted 7 of 8 Values to
+            # "部分" — the attitude after the colon carries the meaning.
+            text = str(value).strip()
+            if text:
+                traits.append(text)
+        definition.personality.traits = traits
         definition.personality.likes = list(bible.preferences.get("食物饮料", []))
         definition.personality.interests = list(bible.preferences.get("游戏", []))
         for mode in bible.modes:
@@ -639,7 +649,10 @@ def _compile_action_ownership(
         parts.extend(str(v) for v in bible.facts.values())
         corpus = "\n".join(parts)
     owned: list[str] = []
+    declared_modes = {mode.id for mode in getattr(bible, "modes", [])}
     for template_id, keywords in ACTION_KEYWORDS.items():
+        if not _mode_contract_met(template_id, declared_modes):
+            continue
         if not keywords or any(keyword in corpus for keyword in keywords):
             owned.append(template_id)
             continue
@@ -653,7 +666,33 @@ def _compile_action_ownership(
             home_space=home_space,
         ):
             owned.append(template_id)
+    # V35-03 D16: some templates exist because the *world declares a mode*, not
+    # because the prose happens to mention them (``late_night_quiet`` is only
+    # meaningful where the bible defines 深夜模式). They carry ``requires_mode``
+    # instead of keywords and are owned exactly when that mode exists — before
+    # this loop they were unownable no matter what the bible said.
+    for template_id, template in ACTION_TEMPLATES.items():
+        if template_id in ACTION_KEYWORDS:
+            continue
+        if not template.get("requires_mode"):
+            continue
+        if _mode_contract_met(template_id, declared_modes):
+            owned.append(template_id)
     return owned
+
+
+def _mode_contract_met(template_id: str, declared_modes: set[str]) -> bool:
+    """Does this world declare every mode the template is bound to?
+
+    ``requires_mode`` is the template's own declaration ("this activity only
+    makes sense in 深夜模式"). A world without that mode owns no such action, so
+    the catalogue never carries an activity no state can ever select (D16).
+    """
+    template = ACTION_TEMPLATES.get(template_id)
+    if not template:
+        return False
+    required = {str(mode) for mode in template.get("requires_mode", []) if str(mode)}
+    return required <= declared_modes
 
 
 __all__ = [

@@ -40,7 +40,7 @@ class FakeOneBotTransport:
 
     # --------------------------------------------------------------- outbound
 
-    async def send(self, payload: dict[str, Any]) -> None:
+    async def send(self, payload: dict[str, Any]) -> int:
         async with self._lock:
             self.send_attempts += 1
             if self._fail_next_sends > 0:
@@ -49,6 +49,7 @@ class FakeOneBotTransport:
         if self._send_delay:
             await asyncio.sleep(self._send_delay)
         self.sent_messages.append(dict(payload))
+        return 10000 + self.send_attempts  # explicit fake sender ACK, never None
 
     def fail_next_send(self, times: int = 1) -> None:
         self._fail_next_sends = int(times)

@@ -110,6 +110,10 @@ class CharacterBible(BaseModel):
     #: §14/§112-§113 reporting — never silent
     unresolved: list[str] = Field(default_factory=list)
     conflicts: list[str] = Field(default_factory=list)
+    #: V35-02: documented semantic merges (e.g. 正式工作=无 + 零工=有).
+    #: A merge is *not* a conflict: it is the compiler stating which reading won,
+    #: so it must never be counted or read as an unresolved clash.
+    merges: list[str] = Field(default_factory=list)
     coverage: dict[str, Any] = Field(default_factory=dict)
 
     def rule(self, rule_id: str) -> BibleRule | None:
@@ -267,6 +271,7 @@ class BibleCompiler:
         bible.social_spaces = _social_space_names(sections)
         bible.rules = self._compile_rules(sections, bible)
         bible.unresolved = self._unresolved(sections, bible)
+        bible.merges = self._merges(bible)
         bible.conflicts = self._conflicts(bible)
         bible.coverage = self._coverage(bible)
         return bible
@@ -357,9 +362,16 @@ class BibleCompiler:
             unresolved.append("Speech Examples 章节未解析")
         return unresolved
 
-    def _conflicts(self, bible: CharacterBible) -> list[str]:
-        """Detected canonical conflicts (§15) — merged, never overwritten."""
-        conflicts: list[str] = []
+    def _merges(self, bible: CharacterBible) -> list[str]:
+        """Documented semantic merges — *not* conflicts.
+
+        §15 wants contradictions surfaced, but a pair that the compiler resolved
+        on purpose ("正式工作=无" + "零工=有" → formal_employment=false +
+        casual_income=true) is a decided reading. Keeping it in ``conflicts``
+        made every downstream report read a settled merge as an open clash
+        (V35-02 静态审计 §conflicts 误标).
+        """
+        merges: list[str] = []
         livelihood = bible.livelihood
         no_job = str(livelihood.get("formal_employment", "")).strip().lower() in (
             "false",
@@ -374,10 +386,15 @@ class BibleCompiler:
             "有",
         )
         if no_job and casual:
-            conflicts.append(
+            merges.append(
                 "正式工作=无 与 零工=有：已按语义合并为 "
                 "formal_employment=false + casual_income=true（不算冲突，记录合并规则）"
             )
+        return merges
+
+    def _conflicts(self, bible: CharacterBible) -> list[str]:
+        """Detected canonical conflicts (§15) — unresolved clashes only."""
+        conflicts: list[str] = []
         facts = bible.facts
         if "生活状态" in facts and "不用工作" in str(facts.get("生活状态", "")):
             pass

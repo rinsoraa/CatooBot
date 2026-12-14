@@ -19,6 +19,54 @@ from app.sandbox.models import (
 )
 
 
+def infeasible_reason(definition: ActionDefinition, objects: Any) -> str:
+    """Why this action must not start at all ("" = it may).
+
+    V35-03 D22: 扔垃圾 is ``-1.0`` on a 0..1 container, so an *empty* bag is not a
+    reason to walk out with it. The rule lives here once and has two consumers —
+    the candidate filter (``decision._requirements_met``) and the start chokepoint
+    (``runtime._start_action``) — because goal steps and external requests call
+    ``_start_action`` directly and never pass through candidate generation.
+    """
+    for object_id, threshold in definition.requires_object_level_above.items():
+        obj = objects.get(object_id)
+        if obj is None:
+            return f"missing object {object_id}"
+        try:
+            level = float(obj.state.get("level", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return f"{object_id}.level unreadable"
+        if level <= float(threshold):
+            return f"{object_id}.level {level:g} <= {float(threshold):g}"
+    return ""
+
+
+def resolve_destination(definition: ActionDefinition, space_ids: set[str] | None = None) -> str:
+    """The destination this action may walk to *in this world* (V35-03 D15).
+
+    ``definition.destination`` is resolved at compile time against the bible's
+    space set. That is the wrong world at runtime: a restored snapshot can be
+    older than the bible and simply not contain the space (the baseline world has
+    no ``outside``), which surfaced as 52 × ``cannot reach outside
+    (unknown_space)`` and left her with no action at all.
+
+    The authored chain is therefore kept on the definition and re-resolved here:
+    the first alternative the live world actually has wins, and ``""`` (no extra
+    travel) when it has none of them — never a fallback to "some shop" (D14).
+    """
+    chain: list[str] = [name for name in definition.destination_alternatives if name]
+    if definition.destination and definition.destination not in chain:
+        chain.insert(0, definition.destination)
+    if not chain:
+        return ""
+    if space_ids is None:
+        return chain[0]
+    for candidate in chain:
+        if candidate in space_ids:
+            return candidate
+    return ""
+
+
 class ActionSystem:
     def __init__(
         self,

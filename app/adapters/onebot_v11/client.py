@@ -20,7 +20,7 @@ from typing import Any
 
 from websockets.asyncio.server import ServerConnection
 
-from app.adapters.onebot_v11.models import ApiResult
+from app.adapters.onebot_v11.models import ApiResult, SendApiData
 from app.core.exceptions import (
     AdapterDisconnected,
     AdapterNotConnected,
@@ -112,7 +112,19 @@ class OneBotV11Connection:
         if future.done():
             return
         if result.ok:
-            future.set_result(result.data)
+            data = result.data
+            if action in (
+                "send_msg",
+                "send_private_msg",
+                "send_group_msg",
+                "send_private_forward_msg",
+                "send_group_forward_msg",
+            ):
+                # Preserve legacy call_api dict shape and non-send .ok semantics.
+                # async/missing/contradictory envelopes are NOT final send ACKs.
+                coherent = result._strict_send_confirmed
+                data = SendApiData(data, confirmed=coherent)
+            future.set_result(data)
         else:
             future.set_exception(
                 OneBotApiError(action, result.retcode, result.status, str(result.data or ""))

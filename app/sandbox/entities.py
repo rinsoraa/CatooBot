@@ -19,6 +19,44 @@ from app.sandbox.models import PetActivity, PetState
 #: default nap spots when the seed lists none (ids, resolved against spaces)
 DEFAULT_NAP_SPOTS = ("bed", "sofa", "floor")
 
+#: The **only** words the pet clause can ever print. The state line is generated
+#: from this table, so anything that wants to recognise "her pet is doing X" in
+#: that text must read this table — matching against the bible's own prose words
+#: instead made ``PT4`` unreachable (档案写「蹭过来」、文本印「在蹭主人要吃的」).
+#:
+#: V35-04 PT4 changed the *source*, not the reader: when the bible declares its own
+#: behaviour words (``pet.actions``), the clause is printed with **those** words and
+#: this table is only the fallback for a bible that declares none. A character whose
+#: prose never names the cat's behaviour then honestly has no PT4 hit instead of a
+#: template phrase pretending the bible said it.
+PET_ACTIVITY_LABELS: dict[PetActivity, str] = {
+    PetActivity.sleeping: "睡着了",
+    PetActivity.idle: "趴着",
+    PetActivity.wandering: "在屋里溜达",
+    PetActivity.approaching_owner: "在蹭主人要吃的",
+    PetActivity.sitting_near_owner: "趴在主人旁边",
+    PetActivity.on_keyboard: "踩在键盘上",
+    PetActivity.eating: "在吃东西",
+    PetActivity.drinking: "在喝水",
+    PetActivity.grooming: "在舔毛",
+}
+
+#: Pet activity → the stems that pick the bible's own word for it (PT4). This is a
+#: *generation* map (which bible word describes what the cat is doing), never a
+#: matcher: the reader must keep matching the bible's words exactly, or a phrase the
+#: bible never wrote would count as "her cat's behaviour is in the prompt".
+PET_ACTIVITY_STEMS: dict[PetActivity, tuple[str, ...]] = {
+    PetActivity.sleeping: ("睡",),
+    PetActivity.idle: ("趴", "躺", "窝"),
+    PetActivity.wandering: ("溜达", "逛", "走"),
+    PetActivity.approaching_owner: ("蹭", "撒娇"),
+    PetActivity.sitting_near_owner: ("趴", "腿上", "旁边"),
+    PetActivity.on_keyboard: ("键盘",),
+    PetActivity.eating: ("吃", "粮"),
+    PetActivity.drinking: ("喝", "水"),
+    PetActivity.grooming: ("舔", "毛"),
+}
+
 
 class PetSystem:
     def __init__(
@@ -29,6 +67,7 @@ class PetSystem:
         clock: Any,
         nap_spots: list[str] | None = None,
         gaming_action_ids: tuple[str, ...] = (),
+        behaviour_words: list[str] | None = None,
     ) -> None:
         self.pet = pet
         self._rng = rng
@@ -36,6 +75,9 @@ class PetSystem:
         self._nap_spots = tuple(nap_spots) if nap_spots else DEFAULT_NAP_SPOTS
         #: owner actions that attract the pet to the keyboard (seed-derived)
         self._owner_room_games = tuple(gaming_action_ids)
+        #: V35-04 PT4: the bible's own behaviour words (趴腿上 / 踩键盘 / 蹭她撒娇 …),
+        #: so the world line is written in the vocabulary the character bible uses.
+        self._behaviour_words = tuple(str(word) for word in (behaviour_words or ()) if str(word))
 
     # ------------------------------------------------------------------- tick
 
@@ -148,20 +190,26 @@ class PetSystem:
     # ---------------------------------------------------------------- reading
 
     def activity_label(self) -> str:
-        labels = {
-            PetActivity.sleeping: "睡着了",
-            PetActivity.idle: "趴着",
-            PetActivity.wandering: "在屋里溜达",
-            PetActivity.approaching_owner: "在蹭主人要吃的",
-            PetActivity.sitting_near_owner: "趴在主人旁边",
-            PetActivity.on_keyboard: "踩在键盘上",
-            PetActivity.eating: "在吃东西",
-            PetActivity.drinking: "在喝水",
-            PetActivity.grooming: "在舔毛",
-        }
-        return labels.get(self.pet.activity, self.pet.activity.value)
+        return PET_ACTIVITY_LABELS.get(self.pet.activity, self.pet.activity.value)
+
+    def behaviour_word(self) -> str:
+        """The bible's own word for what the pet is doing now ("" when it has none).
+
+        V35-04 PT4: the bible says 「行为：睡觉、趴腿上、踩键盘、蹭她撒娇、吃粮、喝水」. The
+        clause must use *that* vocabulary, otherwise the evidence reader (which matches
+        those words) reports "the behaviour never reached the prompt" while the product
+        is printing a parallel template phrase nobody wrote.
+        """
+        for stem in PET_ACTIVITY_STEMS.get(self.pet.activity, ()):
+            for word in self._behaviour_words:
+                if stem in word:
+                    return word
+        return ""
 
     def prompt_line(self) -> str:
+        word = self.behaviour_word()
+        if word:
+            return f"{self.pet.name}{word}（{self.pet.location}）"
         return f"{self.pet.name}{self.activity_label()}（{self.pet.location}）"
 
     def snapshot(self) -> dict[str, Any]:

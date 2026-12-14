@@ -51,6 +51,7 @@ class WebContext:
     _config_admin: Any
     _correction: Any
     _tool_admin: Any
+    _plugin_admin: Any
     _agent_admin: Any
     _social_admin: Any
     _expression_admin: Any

@@ -1688,6 +1688,63 @@ UPDATE procedural_skill_evidence
    AND COALESCE(json_extract(payload, '$.skill_id'), '') <> skill_id;
 """,
     ),
+    (
+        37,
+        "memory conflict keys: subject/predicate/object/polarity (§15 r2)",
+        """
+-- V35-04 C.4 §15 r2：给事实记忆加上"这条讲的是谁、哪类属性、哪个对象、正反极性"。
+-- **只加列，不改不删旧列，也不回填任何猜测值**：老行一律视为 unkeyed
+-- （subject_key='' 或 predicate=''），按规格它们"不可比 → 并存"，靠
+-- memory_conflict_unkeyed_total 观察到底有多少条走兜底。
+ALTER TABLE memories ADD COLUMN subject_key TEXT NOT NULL DEFAULT '';
+ALTER TABLE memories ADD COLUMN predicate TEXT NOT NULL DEFAULT '';
+ALTER TABLE memories ADD COLUMN object TEXT NOT NULL DEFAULT '';
+ALTER TABLE memories ADD COLUMN polarity TEXT NOT NULL DEFAULT 'unknown';
+-- 冲突判定按 (scope_key, subject_key, predicate) 找同主体同谓词的候选；
+-- 没有这条索引就得全表扫，作用在每一条抽取结果上。
+CREATE INDEX IF NOT EXISTS idx_memories_conflict_key
+    ON memories(scope_key, subject_key, predicate);
+""",
+    ),
+    (
+        38,
+        "QQ social actions: confirmation-linked execution ledger (V35-06 片 1)",
+        """
+-- V35-06 片 1：QQ 社交动作（主页赞/空间）执行记录。每一行必须链回一条已 CONSUMED 的
+-- 确认（confirmation_id），无确认链回的行即「无授权外发」，是 C1 门禁的核心判据。
+-- retry_count 固定 0：超时/断连一律 status=unknown，绝不自动重试（§175 不靠重启清锁）。
+CREATE TABLE IF NOT EXISTS social_actions (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    confirmation_id TEXT NOT NULL,
+    action          TEXT NOT NULL,
+    user_id         TEXT NOT NULL DEFAULT '',
+    group_id        TEXT NOT NULL DEFAULT '',
+    arguments_hash  TEXT NOT NULL DEFAULT '',
+    status          TEXT NOT NULL DEFAULT 'unknown',
+    error_type      TEXT NOT NULL DEFAULT '',
+    retry_count     INTEGER NOT NULL DEFAULT 0,
+    result_summary  TEXT NOT NULL DEFAULT '',
+    created_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_social_actions_confirmation
+    ON social_actions(confirmation_id);
+""",
+    ),
+    (
+        39,
+        "sticker display name + usage scenes (V12-S10 表情详情)",
+        """
+-- 维护者 2026-12-12：表情包要有「描述 / 情绪 / 适合的场合 / 名字」。
+-- 描述与情绪库里早就有（visual_summary / emotion_tags），缺的只有名字和场合。
+-- display_name 只是**显示名**，磁盘文件名一个字不动（改名失败会让老记录找不到图）。
+-- usage_scenes 是闭集取值，见 app/media/models.py 的 USAGE_SCENES。
+-- 老行默认空串 / 空数组，由 StickerAsset.label 兜底成文件名去扩展名，不会显示空白。
+ALTER TABLE sticker_assets ADD COLUMN display_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE sticker_assets ADD COLUMN usage_scenes TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE sticker_assets ADD COLUMN name_source TEXT NOT NULL DEFAULT '';
+ALTER TABLE sticker_assets ADD COLUMN named_at INTEGER NOT NULL DEFAULT 0;
+""",
+    ),
 ]
 
 
@@ -1723,7 +1780,18 @@ class Database:
 
     @staticmethod
     def _migrate(conn: sqlite3.Connection) -> list[str]:
-        """Apply pending migrations in order, recording versions applied."""
+        """Apply pending migrations in order, recording versions applied.
+
+        **一个版本 = 一个事务**（审计 2026-12-12）：DDL 与 ``schema_migrations`` 的版本
+        登记必须同进同退。原来先 ``conn.executescript(script)`` 再单独 ``INSERT``，而
+        Python 的 ``executescript`` 会先隐式 COMMIT、之后脚本里的每条 DDL 自己落地，
+        于是可以留下"列加了一半、版本没登记"的中断态：下次启动这段迁移被当成没跑过
+        再执行一遍，那几列已经存在，直接撞 duplicate column，库再也起不来。
+
+        现在把 ``BEGIN IMMEDIATE`` + 脚本 + 版本登记 + ``COMMIT`` 拼成同一段交给
+        SQLite，任何一步失败都整版回滚（SQLite 的 DDL 是事务性的，加列也会回滚）。
+        进程被强杀时同理：未提交的事务下次打开时自动回滚。
+        """
         conn.execute(
             "CREATE TABLE IF NOT EXISTS schema_migrations ("
             "version INTEGER PRIMARY KEY, name TEXT, applied_at INTEGER)"
@@ -1733,13 +1801,22 @@ class Database:
         for version, name, script in _MIGRATIONS:
             if version in existing:
                 continue
-            conn.executescript(script)
-            conn.execute(
-                "INSERT INTO schema_migrations"
-                " (version, name, applied_at) VALUES (?, ?, strftime('%s','now'))",
-                (version, name),
-            )
-            conn.commit()
+            literal = "'" + str(name).replace("'", "''") + "'"
+            try:
+                conn.executescript(
+                    "BEGIN IMMEDIATE;\n"
+                    f"{script.rstrip()}\n"
+                    "INSERT INTO schema_migrations (version, name, applied_at)"
+                    f" VALUES ({int(version)}, {literal}, strftime('%s','now'));\n"
+                    "COMMIT;"
+                )
+            except Exception:
+                # 半套 schema 绝不能留给下一次启动：整版回滚，然后把失败抛出去让人看见。
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
+                raise
             applied.append(f"v{version}:{name}")
         return applied
 
@@ -1767,6 +1844,25 @@ class Database:
         conn = self._require_conn()
         conn.execute(sql, params)
         conn.commit()
+
+    async def execute_rowcount(self, sql: str, params: tuple[Any, ...] = ()) -> int:
+        """Like :meth:`execute`, but reports the **real number of affected rows**.
+
+        存在的理由（R-13）：调用方要靠"这一句到底写没写入"来报告结果，
+        而 ``ON CONFLICT DO NOTHING`` 命不命中只能由影响行数回答——
+        用"事后读回的 id 是不是我这条"去推断，会在同 id 重投时必然报
+        ``inserted``（行根本没写）。``execute()`` 的签名保持不变，
+        需要行数的地方显式走这里，语义才不会含混。
+        """
+        async with self._lock:
+            return await asyncio.to_thread(self._execute_rowcount_sync, sql, params)
+
+    def _execute_rowcount_sync(self, sql: str, params: tuple[Any, ...]) -> int:
+        conn = self._require_conn()
+        cursor = conn.execute(sql, params)
+        affected = int(cursor.rowcount if cursor.rowcount is not None else 0)
+        conn.commit()
+        return affected
 
     async def fetchone(self, sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
         async with self._lock:

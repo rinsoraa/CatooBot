@@ -22,6 +22,9 @@ import asyncio
 import logging
 import random
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
@@ -50,6 +53,27 @@ SwitchableError = (
     UnknownAIError,
     EmptyResponseError,
 )
+
+
+@dataclass
+class _ProbeRoute:
+    request: AIRequest
+    selected: str | None = None
+    truncated: str | None = None
+
+
+_probe: ContextVar[_ProbeRoute | None] = ContextVar("model_probe", default=None)
+
+
+@contextmanager
+def observe_probe(request: AIRequest) -> Iterator[_ProbeRoute]:
+    """One diagnostic only; do not send provenance to upstream providers."""
+    trace = _ProbeRoute(request)
+    token = _probe.set(trace)
+    try:
+        yield trace
+    finally:
+        _probe.reset(token)
 
 
 @dataclass
@@ -205,6 +229,9 @@ class ModelRouter:
 
     async def chat(self, request: AIRequest) -> AIResponse:
         """Route the request across candidate models with automatic failover."""
+        trace = _probe.get()
+        if trace is not None and trace.request is not request:
+            trace = None
         pinned = self._resolve_pinned(request.model)
         attempts: list[RouterAttempt] = []
 
@@ -212,13 +239,26 @@ class ModelRouter:
             if attempts:
                 self._log.info("Fallback -> %s", state.spec.name)
                 self._notify("fallback", state.spec.name)
+            alias = state.spec.name
             outcome = await self._try_model(state, request)
             if isinstance(outcome, AIResponse):
+                if trace is not None:
+                    trace.selected = alias
                 return outcome
-            if isinstance(outcome, (AuthenticationError, InvalidRequestError)):
-                # Broken key/request: no other model can succeed. Abort.
+            if (
+                trace is not None
+                and trace.truncated is None
+                and isinstance(outcome, EmptyResponseError)
+                and outcome.finish_reason == "length"
+            ):
+                trace.truncated = alias
+            if isinstance(outcome, AuthenticationError):
+                # Broken key/permission: no other model can succeed. Abort.
                 self._notify("failed", state.spec.name)
                 raise outcome
+            # R-38（最终口径）：除密钥/权限失效外，其余错误（RateLimit /
+            # InvalidRequest / Server / Timeout / Connection / Unknown）全部
+            # 切换到下一个模型，直到最后一个。
             attempts.append(RouterAttempt(state.spec.name, str(outcome)))
 
         if not attempts:
@@ -323,11 +363,12 @@ class ModelRouter:
                 return exc
 
             except InvalidRequestError as exc:
-                # The request itself is malformed: switching models will not fix it.
+                # R-38（最终口径）：请求被上游拒绝（400/422 无模型信号）也切换，
+                # 不再 abort——只有密钥/权限失效（AuthenticationError）才 abort。
                 state.last_error = str(exc)
                 state.failure_count += 1
                 await self._record_usage(spec, request, attempt, started, ok=False, error=exc)
-                self._log.error("Aborting AI request: %s", exc)
+                self._log.warning("Model %s rejected request: %s", spec.name, exc)
                 return exc
 
             except AIError as exc:  # pragma: no cover - defensive

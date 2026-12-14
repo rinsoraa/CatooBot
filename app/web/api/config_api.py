@@ -29,7 +29,31 @@ from app.web.api.common import (
     read_json,
     unprocessable,
 )
+from app.web.api_errors import ApiError
 from app.web.routes.base import WebContext
+
+
+def save_error(exc: BaseException) -> ApiError | None:
+    """把「保存失败」里两种**状态性**失败翻成明确的中文回执（审计 G9233）。
+
+    通配的 500「服务器内部错误」分不出「这次没写」和「写了但没完整复原」；
+    后者会让用户以为可以接着改主人。这里只给两种状态各一个固定文案（不含异常
+    原文），其余异常仍走 500 兜底。
+    """
+    from app.web.services.config_admin import ConfigCompensationError, ConfigSnapshotError
+
+    if isinstance(exc, ConfigCompensationError):
+        return conflict(
+            "保存失败，且没能完整复原当前状态。为防止越改越乱，主人身份已锁定："
+            "请重启 CatooBot 后再修改主人设置。",
+            code="config.compensation_incomplete",
+        )
+    if isinstance(exc, ConfigSnapshotError):
+        return conflict(
+            "这次保存没有执行：读取当前状态失败。请稍后重试。",
+            code="config.snapshot_failed",
+        )
+    return None
 
 
 class ConfigApiRoutes(WebContext):
@@ -173,6 +197,11 @@ class ConfigApiRoutes(WebContext):
             result = await self._config_admin.save(payload)
         except ValueError as exc:
             raise unprocessable(str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001 - 状态性失败给明确回执，其余 500 兜底
+            mapped = save_error(exc)
+            if mapped is not None:
+                raise mapped from exc
+            raise
         hot = registry.hot_keys(keys)
         restart = registry.restart_keys(keys)
         now = time.time()
@@ -182,7 +211,8 @@ class ConfigApiRoutes(WebContext):
             self._bot.config, keys=keys, overrides_path=self._config_admin.overrides_path
         )
         applied = set(hot)  # a restart-required key is saved, never "live"
-        warnings: list[dict[str, Any]] = []
+        # 服务层的「没被拒、但该让用户知道」的提示（例如旧写法解析不出主人）。
+        warnings: list[dict[str, Any]] = list(result.get("warnings") or [])
         if restart:
             warnings.append(
                 {
@@ -230,5 +260,13 @@ class ConfigApiRoutes(WebContext):
             raise bad_request("yaml 必须是字符串", field="yaml")
         if body.get("confirm") != "raw":
             raise conflict("保存原始 YAML 需要 confirm=raw", code="config.confirm_required")
-        result = await self._config_admin.save_raw(text)
+        try:
+            result = await self._config_admin.save_raw(text)
+        except ValueError as exc:
+            raise unprocessable(str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            mapped = save_error(exc)
+            if mapped is not None:
+                raise mapped from exc
+            raise
         return ok({"saved": True, "notes": result.get("notes", [])}, request=request)

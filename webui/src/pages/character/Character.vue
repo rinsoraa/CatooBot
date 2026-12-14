@@ -17,6 +17,11 @@ import { RouterLink } from 'vue-router'
 
 import { errorMessage } from '@/api/client'
 import { worldApi, type CharacterPayload, type CharacterState } from '@/api/world'
+import type {
+  PersonaBibleApplyResult,
+  PersonaBibleStatus,
+  PersonaBibleValidation,
+} from '@/api/world'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import ErrorState from '@/components/ErrorState.vue'
 import LoadingState from '@/components/LoadingState.vue'
@@ -58,9 +63,89 @@ async function loadCharacter(): Promise<void> {
 
 onMounted(() => {
   void loadCharacter()
+  void loadBibleStatus()
   if (!worldStore.world && !worldStore.loading) void worldStore.loadWorld()
   if (!runtime.overview && !runtime.loading) void runtime.refresh()
 })
+
+// ------------------------------------------------------- persona bible（V35-04 C）
+// 身份的唯一权威是 config/character_bible.md。这张卡片是**唯一真生效**的改档案入口：
+// 看状态 → 编译校验 → 一键应用（先备份）。版本变化可能重置世界（D19 fail-closed），
+// 所以应用前必须把提示和备份路径显示出来。
+
+const bibleStatus = ref<PersonaBibleStatus | null>(null)
+const bibleCheck = ref<PersonaBibleValidation | null>(null)
+const bibleError = ref('')
+const bibleBusy = ref('')
+const bibleApplied = ref<PersonaBibleApplyResult | null>(null)
+const pendingBibleApply = ref(false)
+
+async function loadBibleStatus(): Promise<void> {
+  try {
+    bibleStatus.value = await worldApi.bibleStatus()
+  } catch (caught) {
+    bibleError.value = errorMessage(caught)
+  }
+}
+
+function formatBytes(size: number): string {
+  if (!size) return '0 B'
+  if (size < 1024) return `${size} B`
+  return `${(size / 1024).toFixed(1)} KB`
+}
+
+function formatMtime(stamp: number): string {
+  if (!stamp) return '-'
+  return new Date(stamp * 1000).toLocaleString()
+}
+
+async function validateBible(): Promise<void> {
+  if (bibleBusy.value) return
+  bibleBusy.value = 'validate'
+  bibleError.value = ''
+  bibleApplied.value = null
+  try {
+    bibleCheck.value = await worldApi.validateBible()
+    if (bibleCheck.value.ok) {
+      toast.success('档案编译通过', `版本 ${bibleCheck.value.compiled_version || '-'}`)
+    } else {
+      toast.error('档案编译失败', bibleCheck.value.error || '未知错误')
+    }
+    await loadBibleStatus()
+  } catch (caught) {
+    bibleError.value = errorMessage(caught)
+    toast.error('校验失败', bibleError.value)
+  } finally {
+    bibleBusy.value = ''
+  }
+}
+
+function requestApplyBible(): void {
+  // 版本变化可能重置世界 —— 先给确认弹窗，弹窗里带警告与备份路径
+  pendingBibleApply.value = true
+}
+
+async function confirmApplyBible(): Promise<void> {
+  pendingBibleApply.value = false
+  if (bibleBusy.value) return
+  bibleBusy.value = 'apply'
+  bibleError.value = ''
+  try {
+    bibleApplied.value = await worldApi.applyBible()
+    toast.success(
+      '档案已应用',
+      `人设已按新档案重编译（备份：${bibleApplied.value.backup_path}）`,
+    )
+    await loadBibleStatus()
+    await loadCharacter()
+  } catch (caught) {
+    bibleError.value = errorMessage(caught)
+    toast.error('应用失败', bibleError.value)
+  } finally {
+    bibleBusy.value = ''
+  }
+}
+
 
 function retry(): void {
   void loadCharacter()
@@ -136,6 +221,23 @@ const IDENTITY_LABELS: Record<IdentityKey, string> = {
   occupation: '职业',
   location: '所在地',
   background: '背景故事',
+}
+
+/**
+ * V35-04 D25：每个身份字段**来自档案的哪一节**。
+ * 与 `app/sandbox/persona.py::build_persona_payload` 以及
+ * `app/sandbox/definition.py::_parse_identity` 的实现一一对应；改这里必须同步改那两处，
+ * 反之亦然。`职业`/`背景故事` 是**推导/拼接**值，不是档案里的单一字段。
+ */
+const IDENTITY_SOURCES: Record<IdentityKey, string> = {
+  name: 'Static Facts · 角色名',
+  nickname: 'Static Facts · 别名',
+  age: 'Static Facts · 年龄',
+  birthday: 'Static Facts · 生日',
+  gender: 'Static Facts · 性别',
+  occupation: '生活状态 + Livelihood · casual_income（推导）',
+  location: 'Static Facts · 居住',
+  background: '居住 + 生活状态 + 外貌（拼接）',
 }
 
 const PERSONALITY_KEYS = ['traits', 'likes', 'dislikes', 'habits', 'interests'] as const
@@ -721,6 +823,110 @@ async function confirmImport(): Promise<void> {
         </dl>
       </section>
 
+      <!-- 人设档案（身份的唯一权威）：看状态 → 校验 → 一键应用（先备份） -->
+      <section class="cb-card cb-character__bible" data-test="persona-bible-card">
+        <SectionHeader
+          title="人设档案"
+          description="身份的唯一权威是 config/character_bible.md。这里只做三件事：看状态、编译校验、一键应用。"
+        >
+          <template #actions>
+            <span class="cb-caption" data-test="persona-bible-authority">
+              档案 = 唯一权威
+            </span>
+          </template>
+        </SectionHeader>
+
+        <dl class="cb-character__bible-facts">
+          <div>
+            <dt>路径</dt>
+            <dd data-test="persona-bible-path">{{ bibleStatus?.path || '-' }}</dd>
+          </div>
+          <div>
+            <dt>大小</dt>
+            <dd data-test="persona-bible-bytes">{{ formatBytes(bibleStatus?.bytes || 0) }}</dd>
+          </div>
+          <div>
+            <dt>最后修改</dt>
+            <dd data-test="persona-bible-mtime">{{ formatMtime(bibleStatus?.mtime || 0) }}</dd>
+          </div>
+          <div>
+            <dt>编译版本</dt>
+            <dd data-test="persona-bible-version">{{ bibleStatus?.compiled_version || '-' }}</dd>
+          </div>
+          <div>
+            <dt>运行中版本</dt>
+            <dd data-test="persona-bible-running-version">
+              {{ bibleStatus?.running_version || '-' }}
+            </dd>
+          </div>
+          <div>
+            <dt>sha256</dt>
+            <dd data-test="persona-bible-sha">{{ (bibleStatus?.sha256 || '-').slice(0, 16) }}</dd>
+          </div>
+        </dl>
+
+        <p v-if="bibleStatus?.compile_error" class="cb-character__bible-error" data-test="persona-bible-compile-error">
+          编译失败：{{ bibleStatus?.compile_error }}
+        </p>
+
+        <p class="cb-caption" data-test="persona-bible-hint">
+          改档案的流程：改文件 → 编译校验 → 一键应用。应用会先把旧档案备份到
+          <code data-test="persona-bible-backup-dir">{{ bibleStatus?.backup_dir || '-' }}</code>，
+          失败不会动任何东西（fail-closed）。
+        </p>
+
+        <p class="cb-character__bible-warning" data-test="persona-bible-reset-warning">
+          ⚠️ 改档案会让编译版本变化，<strong>版本变化可能触发世界重置</strong>（D19
+          fail-closed）：应用后沙盒世界的空间/动作仍是启动时那份，要完全生效需要重启，重启前请先备份
+          <code>data/catoobot.db</code>。世界重置不会自动发生，必须由你确认。
+        </p>
+
+        <p v-if="bibleApplied" class="cb-caption" data-test="persona-bible-applied">
+          已应用：{{ bibleApplied.old_version || '(空)' }} → {{ bibleApplied.new_version }}；
+          备份文件 <code data-test="persona-bible-backup-path">{{ bibleApplied.backup_path }}</code>
+          （sha256 {{ bibleApplied.backup_sha256.slice(0, 16) }}）
+          <span v-if="bibleApplied.world_reset_required">
+            · 版本已变化：重启前请先备份数据库，重建世界需要你另行确认。
+          </span>
+        </p>
+
+        <p v-if="bibleError" class="cb-character__bible-error" data-test="persona-bible-error">
+          {{ bibleError }}
+        </p>
+
+        <div class="cb-character__bible-actions">
+          <button
+            type="button"
+            class="cb-btn"
+            data-test="persona-bible-validate"
+            :disabled="bibleBusy !== ''"
+            @click="validateBible"
+          >
+            {{ bibleBusy === 'validate' ? '校验中…' : '编译校验' }}
+          </button>
+          <button
+            type="button"
+            class="cb-btn cb-btn--primary"
+            data-test="persona-bible-apply"
+            :disabled="bibleBusy !== ''"
+            @click="requestApplyBible"
+          >
+            {{ bibleBusy === 'apply' ? '应用中…' : '一键应用' }}
+          </button>
+          <span v-if="bibleCheck" class="cb-caption" data-test="persona-bible-check">
+            校验结果：{{ bibleCheck.ok ? '通过' : '失败' }} · {{ bibleCheck.compiled_version || '-' }}
+          </span>
+        </div>
+      </section>
+
+      <ConfirmDialog
+        v-model:show="pendingBibleApply"
+        title="应用人设档案"
+        :message="`将按当前档案重新编译人设并热加载。版本变化可能触发世界重置（需另行确认），旧档案会先备份到 ${bibleStatus?.backup_dir || 'config/.bible-backups'}。确定应用吗？`"
+        confirm-text="应用档案"
+        @confirm="confirmApplyBible"
+      />
+
       <!-- 人设编辑（identity / personality / speaking_style / behavior_rules / system_prompt） -->
       <section class="cb-card cb-character__editor" data-test="character-persona">
         <SectionHeader
@@ -735,8 +941,18 @@ async function confirmImport(): Promise<void> {
         </SectionHeader>
 
         <form class="cb-character__form" data-test="persona-form" @submit.prevent="savePersona">
-          <fieldset class="cb-character__group" data-test="persona-group-identity">
+          <fieldset
+            class="cb-character__group"
+            data-test="persona-group-identity"
+            data-readonly="true"
+          >
             <legend class="cb-character__group-title">身份</legend>
+            <!-- V35-04 D25 / Owner 2026-11-02：档案是身份的唯一权威，WebUI 只负责「看」
+                 和「指路」。这里展示的是编译结果，字段只读；要改身份请改档案。 -->
+            <p class="cb-caption" data-test="persona-identity-authority-note">
+              身份以 <code>config/character_bible.md</code> 为唯一权威；此处显示的是编译结果，
+              不能在这里改。每个字段下方标出了它来自档案的哪一节。
+            </p>
             <div class="cb-character__grid">
               <label
                 v-for="key in IDENTITY_TEXT_KEYS"
@@ -744,7 +960,14 @@ async function confirmImport(): Promise<void> {
                 class="cb-character__field"
               >
                 <span class="cb-caption">{{ IDENTITY_LABELS[key] }}</span>
-                <NInput v-model:value="personaDraft.identity[key]" :data-test="`persona-identity-${key}`" />
+                <NInput
+                  v-model:value="personaDraft.identity[key]"
+                  readonly
+                  :data-test="`persona-identity-${key}`"
+                />
+                <span class="cb-caption" :data-test="`persona-identity-source-${key}`">
+                  来自 {{ IDENTITY_SOURCES[key] }}
+                </span>
               </label>
               <label class="cb-character__field cb-character__field--wide">
                 <span class="cb-caption">{{ IDENTITY_LABELS.background }}</span>
@@ -752,8 +975,12 @@ async function confirmImport(): Promise<void> {
                   v-model:value="personaDraft.identity.background"
                   type="textarea"
                   :rows="3"
+                  readonly
                   data-test="persona-identity-background"
                 />
+                <span class="cb-caption" data-test="persona-identity-source-background">
+                  来自 {{ IDENTITY_SOURCES.background }}
+                </span>
               </label>
             </div>
           </fieldset>
@@ -1412,5 +1639,48 @@ async function confirmImport(): Promise<void> {
 .cb-character__transfer-applied {
   color: var(--cb-success);
   font-size: var(--cb-text-xs);
+}
+
+/* 人设档案卡片（V35-04 gate C）：状态 + 校验 + 一键应用 + 重置提示 */
+.cb-character__bible-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: var(--cb-space-2) var(--cb-space-4);
+  margin: 0 0 var(--cb-space-3);
+}
+
+.cb-character__bible-facts dt {
+  color: var(--cb-text-muted);
+  font-size: var(--cb-text-xs);
+}
+
+.cb-character__bible-facts dd {
+  margin: 0;
+  font-family: var(--cb-font-mono);
+  font-size: var(--cb-text-sm);
+  word-break: break-all;
+}
+
+.cb-character__bible-warning {
+  margin: 0 0 var(--cb-space-3);
+  padding: var(--cb-space-2) var(--cb-space-3);
+  border: 1px solid var(--cb-warning, var(--cb-border-strong));
+  border-radius: var(--cb-radius-sm);
+  background: var(--cb-surface);
+  color: var(--cb-text);
+  font-size: var(--cb-text-sm);
+}
+
+.cb-character__bible-error {
+  margin: 0 0 var(--cb-space-2);
+  color: var(--cb-danger);
+  font-size: var(--cb-text-sm);
+}
+
+.cb-character__bible-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--cb-space-2);
+  align-items: center;
 }
 </style>

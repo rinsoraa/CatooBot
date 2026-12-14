@@ -26,6 +26,27 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 
+def _audience_key(value: Any) -> dict[str, str]:
+    """The closed audience shape this module compares (R-23)."""
+    data = value if isinstance(value, dict) else {}
+    kind = str(data.get("kind", "") or "")
+    if kind == "group":
+        group_id = str(data.get("group_id", "") or "")
+        return {"kind": "group", "group_id": group_id} if group_id else {}
+    if kind == "private":
+        user_id = str(data.get("user_id", "") or "")
+        return {"kind": "private", "user_id": user_id} if user_id else {}
+    return {}
+
+
+def _withhold(runtime: Any, counts: dict[str, int], reason: str) -> None:
+    """Count one promise withheld from this prompt — reason + count, never text."""
+    counts[reason] = counts.get(reason, 0) + 1
+    note = getattr(getattr(runtime, "commitments", None), "note_audience_block", None)
+    if callable(note):
+        note(reason)
+
+
 class CognitiveContext(BaseModel):
     """The sandbox half of this turn's cognition, with provenance intact."""
 
@@ -47,6 +68,8 @@ class CognitiveContext(BaseModel):
     relevant_relationships: list[dict[str, Any]] = Field(default_factory=list)
     #: open promises with the current interlocutor (Phase 9 §31) — information only
     relevant_commitments: list[dict[str, Any]] = Field(default_factory=list)
+    #: R-23: 被受众规则挡在本轮之外的承诺计数（只记原因与数量，不记正文）
+    commitments_withheld: dict[str, int] = Field(default_factory=dict)
     #: the resolved identity behind ``relationship_target`` (Phase 10 §17):
     #: platform handle → person_id (+ canonical name); memories always key on id
     person: dict[str, Any] = Field(default_factory=dict)
@@ -54,6 +77,23 @@ class CognitiveContext(BaseModel):
     #: relationship / open promises / recent shared episodes / shared memories.
     #: Deterministic, bounded, read-only, rebuilt every turn (never persisted).
     social_situation: dict[str, Any] = Field(default_factory=dict)
+
+    def public_qq_projection(self) -> CognitiveContext:
+        """Unlabelled personal/social/life recollections are not QQ audience grants.
+
+        Current verified public character world remains authoritative. This same
+        projection also defines the allowed memory/experience refs for validation.
+        """
+        return CognitiveContext(
+            character_id=self.character_id,
+            query=self.query,
+            current_world=dict(self.current_world),
+            current_action=self.current_action,
+            current_location=self.current_location,
+            # R-23：投影只去掉"给谁看的内容"，不去掉"拦了几条、为什么拦"——
+            # 计数是证据的一部分，投影后仍要能核算。
+            commitments_withheld=dict(self.commitments_withheld),
+        )
 
     # ------------------------------------------------------------- prompt
 
@@ -122,6 +162,9 @@ class CognitiveContext(BaseModel):
                 }
                 for item in self.relevant_commitments
             ],
+            # R-23：只给计数（渲染器不读这个键，正文不会因此进提示词），
+            # 供日志/证据回答"这一轮挡下了几条、因为什么"。
+            "commitments_withheld": dict(self.commitments_withheld),
             "person": dict(self.person),
             "social_situation": {}
             if not self.social_situation
@@ -268,8 +311,21 @@ class CognitiveContextBuilder:
             "external_id": str(identity.external_ids.get("qq", "") or ""),
         }
 
-    async def build(self, *, query: str = "", relationship_target: str = "") -> CognitiveContext:
-        """Read world + snapshot + memories; never write anything (§14)."""
+    async def build(
+        self,
+        *,
+        query: str = "",
+        relationship_target: str = "",
+        audience: Any = None,
+    ) -> CognitiveContext:
+        """Read world + snapshot + memories; never write anything (§14).
+
+        ``audience``（R-23）是这一回合的受众，闭合形状
+        ``{"kind": "group", "group_id": …}`` / ``{"kind": "private", "user_id": …}``。
+        承诺只在**创建时的受众**里渲染：群承诺只进那个群、私聊承诺只进本人私聊；
+        没有受众的回合或没有受众证明的承诺一律不渲染（只计数），
+        不因为"反正是同一个人"放宽。
+        """
         rt = self._rt
         config = rt.config
         entities = self._entities(relationship_target)
@@ -305,22 +361,39 @@ class CognitiveContextBuilder:
             )
 
         commitments: list[dict[str, Any]] = []
+        withheld: dict[str, int] = {}
         if relationship_target:
             try:
                 person_id = rt.persons.for_qq(str(relationship_target)).person_id
-                commitments = [
-                    {
-                        "commitment_id": commitment.commitment_id,
-                        "kind": commitment.kind.value,
-                        "status": commitment.status.value,
-                        "description": commitment.description,
-                        "due_at": commitment.due_at,
-                        # the wording the arrangement came from — factual context
-                        "time_hint": commitment.time_hint,
-                    }
-                    for commitment in rt.commitments.for_person(person_id)
-                    if commitment.open
-                ][:3]
+                wanted = _audience_key(audience)
+                for commitment in rt.commitments.for_person(person_id):
+                    if not commitment.open:
+                        continue
+                    made_in = _audience_key((commitment.metadata or {}).get("audience"))
+                    if not made_in:
+                        # R-23: 没有受众证明的承诺永不渲染，也不猜。
+                        _withhold(rt, withheld, "unresolved")
+                        continue
+                    if not wanted:
+                        # 这个回合本身没有受众（后台裁定等）：渲染给谁都不对。
+                        _withhold(rt, withheld, "no_audience_context")
+                        continue
+                    if made_in != wanted:
+                        # 群承诺不进私聊、私聊承诺不进群，也不跨群。
+                        _withhold(rt, withheld, "cross_audience")
+                        continue
+                    commitments.append(
+                        {
+                            "commitment_id": commitment.commitment_id,
+                            "kind": commitment.kind.value,
+                            "status": commitment.status.value,
+                            "description": commitment.description,
+                            "due_at": commitment.due_at,
+                            # the wording the arrangement came from — factual context
+                            "time_hint": commitment.time_hint,
+                        }
+                    )
+                commitments = commitments[:3]
             except Exception:  # noqa: BLE001 - context is an aid, never a blocker
                 commitments = []
 
@@ -365,6 +438,7 @@ class CognitiveContextBuilder:
         return CognitiveContext(
             relevant_relationships=relationships,
             relevant_commitments=commitments,
+            commitments_withheld=withheld,
             person=person,
             social_situation=situation,
             character_id=rt.character_id,

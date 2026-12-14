@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import builtins as _builtins
+import hashlib as _hashlib
+import io as _io
+import itertools
+import os as _os
 import sqlite3
 from collections.abc import Iterator
 from pathlib import Path
@@ -152,6 +157,15 @@ def make_bot(tmp_path, adapter: FakeAdapter | None = None, *, sandbox: dict | No
     )
     adapter = adapter or FakeAdapter()
     bot = Bot(config, adapter)
+    # R-18c: the real boot path uses lifecycle_manager for first-boot/version
+    # resets, whose default backup dir is the repo data/character_reset_backup
+    # (private data: character snapshots). Tests must land in tmp_path instead.
+    if getattr(bot, "lifecycle_manager", None) is not None:
+        from app.sandbox import CharacterLifecycleManager
+
+        bot.lifecycle_manager = CharacterLifecycleManager(
+            bot.database, clock=bot._clock, backup_dir=tmp_path / "reset-backup"
+        )
     # v1.2: turn runtime replies are async — keep the debounce tiny in tests.
     bot.config.conversation.debounce.direct_message_ms = 20
     bot.config.conversation.debounce.group_message_ms = 30
@@ -169,6 +183,15 @@ async def make_ready_bot(tmp_path, adapter: FakeAdapter | None = None) -> Bot:
     bot.event_bus.on("message", bot.core_router.on_message)
     await bot.plugins.load_all()
     return bot
+
+
+# R-29：真实 QQ 每条消息的 message_id 都不同；夹具原先恒定 9/10，
+# 让“同一条消息重投”与“两条不同消息”在夹具里无法区分。
+_MESSAGE_IDS = itertools.count(1000)
+
+
+def _next_message_id() -> int:
+    return next(_MESSAGE_IDS)
 
 
 def group_event(
@@ -190,7 +213,7 @@ def group_event(
         "time": 1700000000,
         "message_type": "group",
         "sub_type": "normal",
-        "message_id": 9,
+        "message_id": _next_message_id(),
         "user_id": user_id,
         "group_id": group_id,
         "message": segments,
@@ -212,7 +235,7 @@ def private_event(
         "time": 1700000000,
         "message_type": "private",
         "sub_type": "friend",
-        "message_id": 10,
+        "message_id": _next_message_id(),
         "user_id": user_id,
         "message": [{"type": "text", "data": {"text": text}}],
         "raw_message": text,
@@ -282,3 +305,183 @@ def _real_env_untouched() -> Iterator[None]:
 #
 # and every production deadline stays a real, unscaled value.
 # ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# Repo ``data/`` write gate (R-18c).
+#
+# Why: the private tree's ``data/`` directory holds real memories, real backups
+# and character snapshots. Several tests once wrote into it through a default
+# ``backup_dir`` (``app/sandbox/lifecycle.py``), so months of "test residue"
+# accumulated next to production data. A test that needs a directory must take
+# ``tmp_path`` (or pass an explicit path).
+#
+# Two guards, deliberately different in cost:
+#   * a cheap open()-hook that attributes *which test* opened a file for writing
+#     under ``data/`` (JSON/backup writers go through Python I/O);
+#   * an authoritative before/after snapshot (file list + size + sha256 digest)
+#     of the whole directory, which also catches writes that bypass Python I/O
+#     (SQLite and friends).
+#
+# ``CATOOBOT_DATA_WRITE_GATE=record`` collects offenders without failing — used
+# only to discover them; the default mode fails the session.
+# ---------------------------------------------------------------------------
+
+
+_REPO_DATA = (REPO_ROOT / "data").resolve()
+_DATA_WRITE_MODE = tuple("wax+")
+_DATA_GATE_MODE = _os.environ.get("CATOOBOT_DATA_WRITE_GATE", "enforce")
+_data_open_writes: list[dict[str, str]] = []
+_data_current_test = {"id": ""}
+
+
+def _repo_data_path(target: object) -> str:
+    """The resolved posix path when *target* lands under the repo ``data/``."""
+    try:
+        raw = _os.fspath(target)  # type: ignore[arg-type]
+    except TypeError:
+        return ""
+    if isinstance(raw, bytes):
+        return ""
+    try:
+        path = Path(raw)
+        resolved = (path if path.is_absolute() else Path(_os.getcwd()) / path).resolve()
+    except (OSError, ValueError):
+        return ""
+    if resolved == _REPO_DATA or _REPO_DATA in resolved.parents:
+        return resolved.as_posix()
+    return ""
+
+
+def _note_data_write(target: object) -> None:
+    where = _repo_data_path(target)
+    if not where:
+        return
+    entry = {"path": where, "test": _data_current_test["id"] or "<import/collection>"}
+    if entry not in _data_open_writes:
+        _data_open_writes.append(entry)
+
+
+def _is_write_mode(mode: object) -> bool:
+    if not isinstance(mode, str):
+        return False
+    return any(flag in mode for flag in _DATA_WRITE_MODE)
+
+
+_REAL_OPEN = _builtins.open
+_REAL_IO_OPEN = _io.open
+
+
+def _guarded_open(file, mode="r", *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+    if _is_write_mode(mode):
+        _note_data_write(file)
+    return _REAL_OPEN(file, mode, *args, **kwargs)
+
+
+def _guarded_io_open(file, mode="r", *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+    if _is_write_mode(mode):
+        _note_data_write(file)
+    return _REAL_IO_OPEN(file, mode, *args, **kwargs)
+
+
+_OS_WRITE_FLAGS = _os.O_WRONLY | _os.O_RDWR | _os.O_CREAT | _os.O_APPEND | _os.O_TRUNC
+_REAL_OS_OPEN = _os.open
+
+
+def _guarded_os_open(path, flags, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+    if flags & _OS_WRITE_FLAGS:
+        _note_data_write(path)
+    return _REAL_OS_OPEN(path, flags, *args, **kwargs)
+
+
+_builtins.open = _guarded_open  # type: ignore[assignment]
+_io.open = _guarded_io_open  # type: ignore[assignment]
+_os.open = _guarded_os_open  # type: ignore[assignment]
+
+
+def repo_data_snapshot() -> dict[str, object]:
+    """File list + sizes + digest of the repo ``data/`` tree (missing = empty)."""
+    entries: list[tuple[str, int, str]] = []
+    if _REPO_DATA.is_dir():
+        for path in _REPO_DATA.rglob("*"):
+            if not path.is_file():
+                continue
+            data = path.read_bytes()
+            entries.append(
+                (
+                    path.relative_to(_REPO_DATA).as_posix(),
+                    len(data),
+                    _hashlib.sha256(data).hexdigest(),
+                )
+            )
+    entries.sort()
+    digest = _hashlib.sha256(
+        "".join(f"{name}\t{size}\t{digest}\n" for name, size, digest in entries).encode("utf-8")
+    ).hexdigest()
+    return {
+        "files": len(entries),
+        "bytes": sum(size for _name, size, _digest in entries),
+        "sha256": digest,
+        "entries": {name: (size, digest) for name, size, digest in entries},
+    }
+
+
+@pytest.fixture(autouse=True)
+def _repo_data_test_attribution(request) -> Iterator[None]:
+    """Cheap per-test label used by the open-hook above."""
+    previous = _data_current_test["id"]
+    _data_current_test["id"] = request.node.nodeid
+    try:
+        yield
+    finally:
+        _data_current_test["id"] = previous
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _repo_data_untouched() -> Iterator[dict[str, object]]:
+    """The gate: the repo ``data/`` tree must look exactly the same after the run."""
+    before = repo_data_snapshot()
+    yield before
+    after = repo_data_snapshot()
+    opens = list(_data_open_writes)
+    if _DATA_GATE_MODE == "record":
+        report = REPO_ROOT / "r18c-data-write-report.json"
+        import json as _json
+
+        report.write_text(
+            _json.dumps(
+                {
+                    "mode": "record",
+                    "open_writes": opens,
+                    "files_before": before["files"],
+                    "files_after": after["files"],
+                    "bytes_before": before["bytes"],
+                    "bytes_after": after["bytes"],
+                    "digest_before": before["sha256"],
+                    "digest_after": after["sha256"],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        return
+    added = sorted(set(after["entries"]) - set(before["entries"]))  # type: ignore[arg-type]
+    removed = sorted(set(before["entries"]) - set(after["entries"]))  # type: ignore[arg-type]
+    changed = sorted(
+        name
+        for name in set(before["entries"]) & set(after["entries"])  # type: ignore[arg-type]
+        if before["entries"][name] != after["entries"][name]  # type: ignore[index]
+    )
+    assert not opens, "测试往仓库 data/ 目录写文件了；请改用 tmp_path 或显式目录：\n" + "\n".join(
+        f"  {item['test']} -> {item['path']}" for item in opens[:20]
+    )
+    assert not (added or removed or changed), (
+        "测试改动了仓库 data/ 目录（清单/大小/哈希必须与跑前一致）：\n"
+        + "\n".join(
+            [f"  新增 {name}" for name in added[:20]]
+            + [f"  删除 {name}" for name in removed[:20]]
+            + [f"  变化 {name}" for name in changed[:20]]
+        )
+    )

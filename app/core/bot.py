@@ -10,6 +10,7 @@ mounts QQ user commands.
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import time
 from typing import TYPE_CHECKING, Any
@@ -27,7 +28,12 @@ from app.character.persona_manager import PersonaManager
 from app.character.runtime import CharacterRuntime
 from app.commands.registry import CommandRegistry
 from app.commands.router import CommandRouter
-from app.config.settings import PROJECT_ROOT, AppConfig, explicit_core_friends
+from app.config.settings import (
+    PROJECT_ROOT,
+    AppConfig,
+    effective_core_friends,
+    validate_core_friend_binding,
+)
 from app.config.watcher import ConfigFileWatcher
 from app.core.event_bus import EventBus
 from app.core.lifecycle import Lifecycle
@@ -62,7 +68,18 @@ if TYPE_CHECKING:
 class Bot:
     """The runtime object every subsystem and plugin gets a reference to."""
 
-    def __init__(self, config: AppConfig, adapter: Adapter) -> None:
+    def __init__(
+        self,
+        config: AppConfig,
+        adapter: Adapter,
+        *,
+        model_registry=None,
+        receipt_guard=None,
+        trusted_plugins=None,
+    ) -> None:
+        from app.integrations.onebot.baseline import validate_text_baseline_config
+
+        self._text_baseline = validate_text_baseline_config(config)
         self.config = config
         self.adapter: Adapter = adapter
         self.log = get_logger("CatooBot")
@@ -102,6 +119,7 @@ class Bot:
             self.database,
             router_event_listener=self._on_router_event,
             usage=self.ai_usage,
+            model_registry=model_registry,
         )
         # v0.5: semantic memory (embeddings) is opt-in and independent from chat models.
         self.embeddings = (
@@ -112,7 +130,9 @@ class Bot:
                 # 角色绑定可能是别名（模型用途页的下拉就是别名）：交给嵌入层解析
                 ai_models=config.ai.models,
             )
-            if config.memory.enabled and config.memory.semantic.enabled
+            if config.memory.enabled
+            and config.memory.semantic.enabled
+            and self.ai.model_registry is None
             else None
         )
         # Task 14: writes the database refuses land here instead of vanishing.
@@ -199,6 +219,23 @@ class Bot:
         # acquisition (background) and expression. Ordinary images never become
         # stickers — the boundary lives in app/media/normalizer.
         self.media = MediaRuntime(config=config.media, engine=self.ai, database=self.database)
+        self.role_context = None
+        self.culture_bank = None
+        role_config = config.conversation.d2
+        if role_config.enabled and role_config.role_context_enabled and self._text_baseline is None:
+            from app.character.role_context import CultureBank, RoleContextService, StyleBank
+
+            self.culture_bank = CultureBank(
+                self.database,
+                self.expression_store if config.expression.enabled else None,
+                self.media.library if config.media.enabled else None,
+                owners=lambda: self.config.permissions.superusers,
+            )
+            self.role_context = RoleContextService(
+                StyleBank(role_config.style_samples), self.culture_bank, self.log
+            )
+            self.character.role_context_enabled = True
+            self.character.role_context = self.role_context
 
         # v1.2 character continuity + conversation turn runtime. The runtime
         # only buffers/classifies/decides; the chat plugin binds the actual
@@ -206,6 +243,7 @@ class Bot:
         from app.continuity import ContinuityStore
         from app.continuity.manager import ContinuityManager
         from app.conversation.decision import ConversationDecisionEngine
+        from app.conversation.delivery import Delivery
         from app.conversation.runtime import ConversationTurnRuntime
 
         self.continuity: ContinuityManager | None = None
@@ -214,10 +252,17 @@ class Bot:
                 ContinuityStore(self.database, config.continuity),
                 clock=self._clock,
             )
+        conversation_delivery = Delivery(
+            self.database,
+            self.log,
+            max_receipts=config.conversation.d2.delivery_max_receipts,
+            guard=receipt_guard,
+        )
         self.conversation = ConversationTurnRuntime(
             config.conversation,
             ConversationDecisionEngine(config.conversation),
             clock=self._clock,
+            delivery=conversation_delivery,
         )
         # v2.0 Character Life Sandbox: when enabled it IS her world — the
         # legacy WorldRuntime does not start at all (v2.0 §17-§19).
@@ -262,19 +307,38 @@ class Bot:
         # the same explicit mapping (config.sandbox.core_friend_identities /
         # core_friend_ids), so 示例好友 cannot be a core friend in one place and a
         # stranger in another.
-        self.core_friend_ids: set[str] = set()
-        try:
-            core_names = getattr(getattr(self.sandbox, "seed", None), "core_friend_names", []) or []
-            self.core_friend_ids = set(
-                explicit_core_friends(config.sandbox, core_names=core_names).keys()
+        #
+        # One source, resolved *live*: ``core_friend_ids`` below is a property,
+        # so saving 「主人」 takes effect at once in every reader instead of
+        # leaving each subsystem on its own boot snapshot (audit 2026-11-25 高危②).
+        core_names = getattr(getattr(self.sandbox, "seed", None), "core_friend_names", []) or []
+        # V35-02 G3: fail closed *before* the forgiving wiring below — a configured
+        # id that the archive does not declare would silently promote a stranger to
+        # core friend, so this raise must not be swallowed by the except below.
+        self.core_friend_binding = validate_core_friend_binding(
+            config.sandbox, bible_core_names=core_names
+        )
+        # ``verified=False`` 必须有人读：没有档案可对照时绑定会原样保留，用户有权
+        # 知道「这一份没经过档案校验」。启动说明 + ``/api/v1/runtime.core_friend``
+        # 两个消费点；号码与称呼一个都不写（私密信息，日志不是它们的落点）。
+        if self.core_friend_binding.get("bound") and not self.core_friend_binding.get("verified"):
+            self.log.warning(
+                "[Identity] core_friend_binding.unverified bound=%d — 核心好友绑定没有经过"
+                "档案校验（沙盒没开或没起来，或档案没有声明核心好友）；已按配置保留，"
+                "启用沙盒或修好档案后重启会重新校验",
+                len(self.core_friend_binding["bound"]),
             )
-            self.character.relationships.set_core_friends(self.core_friend_ids)
+        try:
+            self.refresh_core_friends()
         except Exception:  # noqa: BLE001 - identity wiring must not stop startup
             self.log.exception("Core friend wiring failed; continuing without it")
 
         # Phase 13 §57: the real external gateway is opt-in; when it is on, the
         # sandbox answers QQ messages (the v1.2 chat path keeps non-message
         # events), and when it is off nothing about the old behaviour changes.
+        from app.character.shared_context import QQContextService
+
+        self.qq_context = QQContextService(self)
         self.onebot_gateway: Any = None
         if (
             self.sandbox is not None
@@ -288,10 +352,20 @@ class Bot:
                 self.onebot_gateway = OneBotGateway(
                     self.sandbox,
                     transport=ServerTransport(
-                        self.adapter, logger=self.log, fallback=self.handle_event
+                        self.adapter,
+                        logger=self.log,
+                        fallback=self.handle_event,
+                        baseline=self._text_baseline,
                     ),
                     config=config.onebot,
                     clock=self._clock,
+                    context_service=self.qq_context,
+                    baseline=self._text_baseline,
+                    delivery=conversation_delivery,
+                    d2_enabled=config.conversation.d2.enabled,
+                    group_context=self.conversation.context_assembler,
+                    # QQ 与第一方私聊共用同一个受限网页读取器（默认关闭）
+                    link_reader=getattr(self.media, "links", None),
                 )
                 self.log.warning(
                     "[OneBot] gateway enabled: inbound QQ messages are answered by the"
@@ -300,6 +374,8 @@ class Bot:
             except Exception:  # noqa: BLE001 - gateway trouble must not stop startup
                 self.log.exception("OneBot gateway initialization failed; continuing without it")
                 self.onebot_gateway = None
+        if self._text_baseline is not None and self.onebot_gateway is None:
+            raise RuntimeError("text baseline requires Gateway initialization; no legacy fallback")
 
         # Phase 14: the long-lived runtime — one thin scheduler drives the
         # sandbox's existing tick, so life continues without any chat message.
@@ -402,13 +478,18 @@ class Bot:
         self.lifecycle = Lifecycle(self)
         self.router = CommandRouter(self, self.commands, prefix=config.bot.command_prefix)
         self.core_router = CoreRouter(self)
-        self.plugins = PluginLoader(self)
+        from app.conversation.topic_context import ContextAssembler
+
+        self._web_group_inbox = ContextAssembler(max_age=0, limit=0)
+        self.plugins = PluginLoader(self, trusted_types=trusted_plugins)
         self.api = BotApi(self)
         # Single AuthService instance: the WebServer logs users in with it and the
         # config page changes passwords through it.
-        from app.web.auth import AuthService
+        self.web_auth = None
+        if config.web.enabled:
+            from app.web.auth import AuthService
 
-        self.web_auth = AuthService(config.web, self.database)
+            self.web_auth = AuthService(config.web, self.database)
         self.web: WebServer | None = None  # attached in start() when enabled
         self.started_at: float | None = None
 
@@ -439,6 +520,20 @@ class Bot:
 
     async def handle_event(self, event: Event) -> None:
         """Adapter sink: every parsed protocol event enters the bus here."""
+        if self._text_baseline is not None:
+            return  # profile uses ServerTransport exclusively, never the legacy bus
+        from app.conversation.topic_context import active_web_group_inbox
+        from app.message.event import RecallNotice
+
+        account = self.self_id
+        if self.is_connected and account and event.self_id == account:
+            inbox = active_web_group_inbox(self)
+            if inbox is not None:
+                if isinstance(event, RecallNotice) and event.notice_type == "group_recall":
+                    if event.group_id and event.message_id:
+                        inbox.web_forget(str(event.group_id), str(event.message_id))
+                elif self.onebot_gateway is None:
+                    inbox.web_accept_legacy(event, account, self._clock())
         await self.event_bus.emit(event)
 
     def _on_router_event(self, event: str, model_name: str | None) -> None:
@@ -483,14 +578,50 @@ class Bot:
             return None
         return bool(sandbox.is_asleep())
 
+    def core_friend_map(self) -> dict[str, str]:
+        """The one validated QQ→称呼 map, read from the *live* configuration.
+
+        ``self.config`` is replaced on every save (``ConfigAdminService.apply``),
+        so this answers with what is in effect now — not what was in effect at
+        startup. Entries naming a person the archive never declares are dropped
+        (``effective_core_friends``); a bad configuration is refused at startup.
+        """
+        config = getattr(self, "config", None)
+        sandbox_cfg = getattr(config, "sandbox", None)
+        if sandbox_cfg is None:
+            return {}
+        names = getattr(
+            getattr(getattr(self, "sandbox", None), "seed", None), "core_friend_names", []
+        )
+        return effective_core_friends(sandbox_cfg, core_names=names or [])
+
+    @property
+    def core_friend_ids(self) -> set[str]:
+        """Configured core-friend QQ ids — a live view, never a boot snapshot."""
+        return set(self.core_friend_map())
+
+    def refresh_core_friends(self) -> set[str]:
+        """Push the live bindings into subsystems that cache the id set.
+
+        The relationship stage table keeps its own copy (``set_core_friends``);
+        everything else reads :meth:`core_friend_map` directly. In-memory only:
+        no rows are rewritten and nobody is deleted.
+        """
+        ids = self.core_friend_ids
+        relationships = getattr(getattr(self, "character", None), "relationships", None)
+        if relationships is not None:
+            relationships.set_core_friends(ids)
+        return ids
+
     def is_core_friend(self, user_id: int | str) -> bool:
         """True for the QQ ids explicitly configured as core friends.
 
         Works with or without the sandbox: the answer comes from configuration
-        (``sandbox.core_friend_identities`` / ``core_friend_ids``) resolved at
-        startup, so the chat side and the world agree on who she lives around.
+        (``sandbox.core_friend_identities`` / ``core_friend_ids``) read *now*,
+        so the chat side and the world agree on who she lives around even when
+        the operator saves a new owner while the process is running.
         """
-        return str(user_id) in getattr(self, "core_friend_ids", set())
+        return str(user_id) in self.core_friend_map()
 
     async def _apply_prompt_overrides(self) -> None:
         """Push the stored WebUI prompt overrides into the memory extractor.
@@ -542,20 +673,51 @@ class Bot:
         stored_version = await sandbox.store.state_get("bible_version")
         first_v2_boot = not stored_version
         changed = bool(stored_version) and stored_version != sandbox.bible.version
-        # v2.0 §3/§120: v2.0's first boot (or a changed bible) wipes the old
-        # character's data once — archived to data/character_reset_backup first.
-        if (changed or first_v2_boot) and self.config.sandbox.reset_on_bible_change:
+        # A version mismatch must not fall through into restoring an incompatible
+        # world merely because automatic reset was disabled. Normal assembly
+        # cannot opt into destructive offline maintenance.
+        if (changed or first_v2_boot) and not self.config.sandbox.reset_on_bible_change:
+            raise RuntimeError("sandbox_initialization_or_version_review_required")
+        if changed or first_v2_boot:
             assert self.lifecycle_manager is not None
+            # V35-03 D19: an automatic reset is only ever allowed on a database with
+            # no character data at all (a real first install). A stale bible version
+            # on a populated database must be an explicit offline decision — wiping
+            # her world to "fix" a version mismatch is data loss, not maintenance.
+            empty = await self.lifecycle_manager.character_data_is_empty()
+            if not empty:
+                raise RuntimeError(
+                    "sandbox_reset_requires_offline_maintenance: "
+                    f"bible changed ({stored_version or 'unstamped'} → {sandbox.bible.version}) "
+                    "but the database already holds character data. Refusing to start "
+                    "instead of wiping her world; back up data/catoobot.db, then run the "
+                    "offline maintenance reset "
+                    "(`python -m app.maintenance.reset --offline-maintenance`, D26) "
+                    "and start again."
+                )
             self.log.warning(
-                "[Sandbox] %s; resetting character data",
+                "[Sandbox] %s; initializing a new world on an empty database",
                 (
                     f"bible changed ({stored_version} → {sandbox.bible.version})"
                     if changed
                     else "first v2.0 boot"
                 ),
             )
-            report = await self.lifecycle_manager.reset_character(confirm=True)
-            await sandbox.store.state_set("bible_version", sandbox.bible.version)
+            report = await self.lifecycle_manager.reset_character(
+                confirm=True, allow_offline_maintenance=True
+            )
+            if (
+                not isinstance(report, dict)
+                or report.get("ok") is not True
+                or report.get("status") != "COMMITTED"
+                or report.get("verified") is not True
+            ):
+                raise RuntimeError(
+                    "sandbox_reset_not_verified_committed: the initialization transaction "
+                    "did not commit cleanly; nothing was started (backup left in place)"
+                )
+            # Do not pre-stamp a version: only successful world initialisation
+            # may establish it. Rejected/unknown/cancelled resets never start.
             self.log.info(
                 "[Sandbox] character reset: %d tables cleared (backup=%s)",
                 len(report.get("removed", {})),
@@ -563,34 +725,231 @@ class Bot:
             )
             if self.continuity is not None:
                 await self.continuity.reload()
-        await sandbox.start()
+        from app.sandbox.store import SnapshotCorrupted
+
+        try:
+            await sandbox.start()
+        except SnapshotCorrupted as exc:
+            damaged = list(getattr(exc, "damaged_ids", []) or [])
+            raise RuntimeError(
+                "sandbox_world_unreadable: the newest world snapshots cannot be restored "
+                f"(checked {len(damaged)} row(s)"
+                f"{': ' + ', '.join(str(i) for i in damaged) if damaged else ''}). "
+                "Refusing to start so the existing world is not overwritten by a fresh seed; "
+                "back up data/catoobot.db, then decide in the maintenance page whether to "
+                "rebuild the world."
+            ) from exc
         # v2.0 §2: the bible is the canonical source for who she is — the WebUI
         # /character page and the chat prompt both read this persona.
+        # V35-04 OI-02：这次启动的身份来源，供下面那行日志如实标注。
+        sync_state = "disabled" if not self.config.sandbox.sync_persona_from_bible else "no_change"
         if self.config.sandbox.sync_persona_from_bible:
             try:
                 from app.character.persona import Persona
-                from app.sandbox.persona import build_persona_payload
+                from app.sandbox.persona import PERSONA_PROMPT_SCHEMA, build_persona_payload
 
                 synced_version = await sandbox.store.state_get("persona_synced_version")
+                synced_schema = await sandbox.store.state_get("persona_prompt_schema")
                 needs_sync = (
                     not self.personas.persona.is_configured()
                     or synced_version != sandbox.bible.version
+                    # V35-02 defect fix: a persona synced *before* the segmented prompt
+                    # existed keeps an empty ``prompt_sections`` forever (the version
+                    # never changes on a code change), and the gateway prompt then
+                    # silently loses S7b/S8/S6.relationship_notes. The schema stamp
+                    # forces exactly one rebuild per prompt-schema generation.
+                    or str(synced_schema or "") != str(PERSONA_PROMPT_SCHEMA)
                 )
                 if needs_sync:
                     payload = build_persona_payload(sandbox.bible)
                     await self.personas.save(Persona.model_validate(payload))
                     await self.character.personas.load()
                     await sandbox.store.state_set("persona_synced_version", sandbox.bible.version)
-                    self.log.info("[Sandbox] persona synced from bible %s", sandbox.bible.version)
+                    await sandbox.store.state_set(
+                        "persona_prompt_schema", str(PERSONA_PROMPT_SCHEMA)
+                    )
+                    sync_state = "rebuilt"
+                    self.log.info(
+                        "[Sandbox] persona synced from bible %s (prompt schema %s)",
+                        sandbox.bible.version,
+                        PERSONA_PROMPT_SCHEMA,
+                    )
             except Exception:  # noqa: BLE001 - persona sync must not stop boot
+                sync_state = "failed"
                 self.log.exception("[Sandbox] persona sync from bible failed")
+        # V35-04 OI-02（D25）：每次启动都留一行身份来源与字段名。
+        # 只在“重建发生”时打，绝大多数启动就没有日志面可对照 —— 那样 M2 的
+        # identity_background 恒为 410/0，“重建有没有把身份文本弄丢”就只能靠声明。
+        # 只写来源与字段名，**不写值**（身份文本是私人内容）。
+        from app.character.persona import (
+            IDENTITY_SOURCE_BIBLE,
+            IDENTITY_SOURCE_STORED,
+            identity_log_line,
+        )
+
+        persona_obj = getattr(getattr(self, "personas", None), "persona", None)
+        self.log.info(
+            "%s",
+            identity_log_line(
+                persona_obj,
+                source=(
+                    IDENTITY_SOURCE_BIBLE if sync_state == "rebuilt" else IDENTITY_SOURCE_STORED
+                ),
+                bible_version=str(getattr(getattr(sandbox, "bible", None), "version", "") or ""),
+            ),
+        )
         narrate().world(
             f"她已经在过自己的日子了（{sandbox.status_line()}）",
             detail=f"沙盒就绪 · 模式 {'+'.join(sandbox.modes.ids()) or 'home'}",
         )
 
+    # ------------------------------------- V35-01 passive text baseline (profile)
+
+    async def _restore_baseline_world_readonly(self) -> None:
+        """Prove the world is a known, already-initialized snapshot — then read it.
+
+        This never initializes anything: no ``sandbox.start()``, no seed, no
+        settle, no goal/commitment replay and no version stamp. A mismatch or an
+        unfinished world refuses startup instead of pretending to be ready.
+        """
+        sandbox = self.sandbox
+        if sandbox is None:
+            raise RuntimeError("text baseline requires the sandbox subsystem")
+        expected = str(getattr(getattr(sandbox, "bible", None), "version", "") or "")
+        if not expected:
+            raise RuntimeError("text baseline requires a compiled synthetic bible")
+        stored = await sandbox.store.state_get("bible_version")
+        if not stored or stored != expected:
+            raise RuntimeError("text baseline refuses an uninitialized or changed world")
+        snapshot = await sandbox.store.latest_snapshot()
+        if snapshot is None:
+            raise RuntimeError("text baseline requires an existing synthetic snapshot")
+        if str(getattr(snapshot, "bible_version", "") or "") != expected:
+            raise RuntimeError("text baseline snapshot/book version mismatch")
+        if not await sandbox._restore():
+            raise RuntimeError("text baseline read-only snapshot restore failed")
+        if getattr(sandbox, "current_action", None) is not None:
+            raise RuntimeError("text baseline refuses a world with an activity in progress")
+        from app.sandbox.commitments import CommitmentStatus
+        from app.sandbox.goals import GoalStatus
+
+        character_id = str(getattr(sandbox, "character_id", "") or "")
+        snapshot_created = float(getattr(snapshot, "created_at", 0.0) or 0.0)
+        for row in await sandbox.store.list_goals(character_id=character_id):
+            try:
+                status = GoalStatus(str(row.get("status", "")))
+            except ValueError as exc:
+                raise RuntimeError("text baseline refuses an unknown goal status") from exc
+            if status.terminal:
+                continue
+            # A freshly seeded world carries seed-derived goals that were never
+            # touched. They may load only when they predate the snapshot and
+            # show no execution trace at all; anything in flight is refused.
+            # (The exact prepared goal set is bound by the runner manifest.)
+            if status is not GoalStatus.pending:
+                raise RuntimeError("text baseline refuses an active or blocked goal")
+            step = row.get("current_step")
+            if isinstance(step, str):
+                # store.list_goals decodes this column, but a raw row (or a
+                # fixture) may still carry the JSON text: treat "{}"/"" as empty
+                # and anything else as a materialized step.
+                try:
+                    step = json.loads(step) if step.strip() else None
+                except ValueError:
+                    step = step
+            created = float(row.get("created_at", 0.0) or 0.0)
+            if created > snapshot_created + 1.0 or created < snapshot_created - 60.0:
+                raise RuntimeError("text baseline refuses a goal outside the seed window")
+            if (
+                step
+                or float(row.get("progress", 0.0) or 0.0) != 0.0
+                or int(row.get("retry_count", 0) or 0) != 0
+                or float(row.get("last_attempt_at", 0.0) or 0.0) != 0.0
+                or float(row.get("next_eligible_at", 0.0) or 0.0) != 0.0
+            ):
+                raise RuntimeError("text baseline refuses a goal that was already executed")
+        for row in await sandbox.store.list_commitments(character_id=character_id):
+            try:
+                if not CommitmentStatus(str(row.get("status", ""))).terminal:
+                    raise RuntimeError("text baseline refuses a world with open commitments")
+            except ValueError as exc:
+                raise RuntimeError("text baseline refuses an unknown commitment status") from exc
+        # The latest snapshot alone never proves the world is idle: SandboxRuntime
+        # ._restore reads that row only and never inspects persisted in-flight
+        # state. These read-only checks close that gap, so "passive read-only"
+        # cannot silently become "loads a world with something still running".
+        unfinished_actions = await self.database.fetchone(
+            "SELECT COUNT(*) AS n FROM sandbox_actions WHERE ended_at = 0"
+        )
+        if unfinished_actions is None or int(unfinished_actions["n"]):
+            raise RuntimeError("text baseline refuses a world with an unfinished action")
+        from app.tasks.models import TaskState
+
+        for row in await self.database.fetchall("SELECT state FROM agent_task_runs"):
+            try:
+                if not TaskState(str(row.get("state", ""))).terminal:
+                    raise RuntimeError("text baseline refuses a world with an unfinished task")
+            except ValueError as exc:
+                raise RuntimeError("text baseline refuses an unknown task state") from exc
+        # SandboxPhase has no "idle": a closed, settled fixture stays "running"
+        # or "stopped"; transient/crash phases are refused, as are unknowns.
+        phase = str(await sandbox.store.state_get("phase") or "")
+        if phase not in {"running", "paused", "stopped"}:
+            raise RuntimeError("text baseline refuses a non-idle world phase")
+        queue_raw = await sandbox.store.state_get("external_queue_state")
+        if queue_raw:
+            try:
+                queue_state = json.loads(queue_raw)
+            except (TypeError, ValueError) as exc:
+                raise RuntimeError("text baseline refuses an unreadable external queue") from exc
+            if not isinstance(queue_state, dict) or queue_state.get("pending"):
+                raise RuntimeError("text baseline refuses pending external events")
+
+    async def _start_text_baseline(self) -> None:
+        """Start the passive text-only profile: no plugins, scheduler, tasks, web.
+
+        Only the QQ Gateway (single audience, text only) plus the chat context
+        reader and the existing delivery chain run. No world step is ever taken.
+        """
+        self.started_at = time.time()
+        await self.database.connect()
+        await self.character.start()
+        if self.continuity is not None:
+            await self.continuity.start()
+        await self._restore_baseline_world_readonly()
+        if self.onebot_gateway is None:
+            raise RuntimeError("text baseline requires an initialized Gateway")
+        # The socket stays the same reverse-WS server; the gateway only routes.
+        await self.adapter.start()
+        await self.onebot_gateway.start()
+        baseline = self._text_baseline
+        self.log.warning(
+            "[TextBaseline] passive text-only profile active: audience=%s, "
+            "no plugins/scheduler/tasks/web/world step; media/tools/initiative disabled",
+            baseline.audience_user_id if baseline is not None else "unavailable",
+        )
+
+    async def _shutdown_text_baseline(self) -> None:
+        """Stop the profile without ever persisting or settling a world step."""
+        if self.onebot_gateway is not None:
+            try:
+                await self.onebot_gateway.stop()
+            except Exception:  # noqa: BLE001 - external STOP still must run
+                self.log.exception("[Gateway] shutdown drain failed")
+        try:
+            await self.adapter.stop()
+        except Exception:  # noqa: BLE001
+            self.log.exception("Adapter stop raised (ignored during shutdown)")
+        await self.conversation.shutdown()
+        await self.ai.close()
+        await self.database.close()
+        self.log.info("[TextBaseline] passive profile stopped (no world shutdown ran)")
+
     async def start(self) -> None:
         """Load DB + plugins, wire the event bus, start adapter and WebUI."""
+        if self._text_baseline is not None:
+            await self._start_text_baseline()
+            return
         self.started_at = time.time()
 
         story = narrate()
@@ -642,9 +1001,9 @@ class Bot:
         if self.sandbox is not None:
             try:
                 await self._boot_sandbox()
-            except Exception:  # noqa: BLE001
-                self.log.exception("Sandbox boot failed; chat continues without it")
-                self.sandbox = None
+            except Exception:  # noqa: BLE001 - never connect after uncertain lifecycle work
+                self.log.exception("Sandbox boot blocked; startup aborted before transport")
+                raise
 
         # v1.2 continuity state loads from DB (with TTL decay) before chatting.
         if self.continuity is not None:
@@ -1031,11 +1390,27 @@ class Bot:
         story.blank()
         story.panel("CatooBot 已就绪 · developer Rinsora", lines, accent="bright_green")
         story.blank()
-        story.say(
-            "world",
-            console.paint("她已经开始过自己的日子了", "bright_cyan"),
-            detail="QQ 里直接说话即可，管理看 WebUI /sandbox",
-        )
+        if self.sandbox is not None and self.sandbox.enabled:
+            story.say(
+                "world",
+                console.paint("她已经开始过自己的日子了", "bright_cyan"),
+                detail="QQ 里直接说话即可，管理看 WebUI /sandbox",
+            )
+        elif not getattr(self.config.sandbox, "enabled", False):
+            # 沙盒是被配置关掉的：说「启用」，指回设置，别让人去查异常。
+            story.say(
+                "world",
+                console.paint("生活沙盒被关掉了，世界那边先停着", "bright_yellow"),
+                detail="在设置里启用沙盒后重启，她才会有自己的日子；QQ 里照常能说话",
+            )
+        else:
+            # 沙盒开着却没起来（档案读不出来等）：这是故障，不是开关问题，
+            # 给的是「修好了再重启」，不能让人去设置里找一个本来就开着的开关。
+            story.say(
+                "world",
+                console.paint("生活沙盒没起来，世界那边先停着", "bright_yellow"),
+                detail="沙盒开着但初始化失败（常见是档案读不出来），看日志修好再重启；QQ 照常能用",
+            )
 
     async def _run_sticker_indexer(self) -> None:
         """Background scan of the sticker import directory (v1.1 §15-§17)."""
@@ -1927,6 +2302,9 @@ class Bot:
         if getattr(self, "_shutdown_started", False):
             return
         self._shutdown_started = True
+        if self._text_baseline is not None:
+            await self._shutdown_text_baseline()
+            return
         # A2: freeze Minecraft world-write authority before any potentially long
         # async cleanup. STOP/terminal handling/persistence stay available.
         if self.minecraft is not None:
@@ -1942,6 +2320,11 @@ class Bot:
         if self.consolidation_scheduler is not None:
             await self.consolidation_scheduler.stop()
         await self.scheduler.stop()
+        if self.onebot_gateway is not None:
+            try:
+                await self.onebot_gateway.stop()
+            except Exception:  # noqa: BLE001 - external STOP still must run
+                self.log.exception("[Gateway] shutdown drain failed")
         if self.sandbox is not None:
             try:
                 await self.sandbox.shutdown()
@@ -1956,8 +2339,6 @@ class Bot:
         await self.tools.close()
         await self.ai.close()
         try:
-            if self.onebot_gateway is not None:
-                await self.onebot_gateway.stop()
             # A2: freeze dispatch and stop in-flight actions while the Node callback
             # receiver and STOP channel are still alive; then disconnect/release owner.
             if self.task_coordinator is not None:

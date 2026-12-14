@@ -17,14 +17,19 @@ W5 起 ``DomainApiRoutes`` 同时承载 ``SocialApiRoutes``（``app/web/api/soci
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
+import shutil
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
 from aiohttp import web
 
 from app.activity.model import ActivitySource, TransitionReason
+from app.config.settings import PROJECT_ROOT
+from app.conversation.first_party import is_qq_session
 from app.web.api.common import (
     API_PREFIX,
     bad_request,
@@ -39,6 +44,7 @@ from app.web.api.common import (
 )
 from app.web.api.social_api import SocialApiRoutes
 from app.web.routes.base import WebContext
+from app.web.services.admin import SessionChannelNotAllowed
 from app.web.services.read_model import RuntimeReadService
 from app.web.services.world_read import WorldReadService
 
@@ -123,6 +129,147 @@ class DomainApiRoutes(SocialApiRoutes, WebContext):
 
     async def _v1_character_state(self, request: web.Request) -> web.Response:
         return ok(await self._admin.character_state(), request=request)
+
+    # ------------------------------------------- persona bible (V35-04 gate C)
+    # Owner 2026-11-02：身份以 `config/character_bible.md` 为唯一权威。WebUI 负责
+    # “看”和“指路”，同时必须给一个**真生效**的改档案入口：改档案 → 编译校验 →
+    # 重编译并应用。三条产品契约就落在这三个端点上，不是 UI 细节：
+    #
+    #   * 状态/校验**不写盘**；校验失败不改任何东西（fail-closed）；
+    #   * 应用前先备份，备份路径随结果返回（操作者看得见，可回滚）；
+    #   * 版本变化可能重置世界（D19 的 fail-closed 规则），结果带 ``world_reset_risk``，
+    #     UI 必须在确认之前把它显示出来。
+    BIBLE_BACKUP_DIR = "config/.bible-backups"
+
+    def _bible_file(self) -> Path:
+        return PROJECT_ROOT / str(self._bot.config.sandbox.bible_path)
+
+    def _bible_status(self) -> dict[str, Any]:
+        path = self._bible_file()
+        sandbox = getattr(self._bot, "sandbox", None)
+        running = str(getattr(getattr(sandbox, "bible", None), "version", "") or "")
+        status: dict[str, Any] = {
+            "path": str(path),
+            "relative_path": str(self._bot.config.sandbox.bible_path),
+            "exists": path.is_file(),
+            "bytes": 0,
+            "sha256": "",
+            "mtime": 0.0,
+            "compiled_version": "",
+            "compile_error": "",
+            "running_version": running,
+            "reset_on_bible_change": bool(self._bot.config.sandbox.reset_on_bible_change),
+            "backup_dir": str(PROJECT_ROOT / self.BIBLE_BACKUP_DIR),
+            "world_reset_warning": (
+                "改动会让编译版本变化，版本变化可能触发世界重置（D19 fail-closed）："
+                "现有世界只有在你确认备份后才会重建，重启前请先备份 data/catoobot.db。"
+            ),
+        }
+        if not path.is_file():
+            return status
+        raw = path.read_bytes()
+        status.update(
+            {
+                "bytes": len(raw),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "mtime": path.stat().st_mtime,
+            }
+        )
+        try:
+            from app.sandbox.bible import BibleCompiler
+
+            status["compiled_version"] = BibleCompiler(str(path)).compile().version
+        except Exception as exc:  # noqa: BLE001 - a broken file must be reported, not raised
+            status["compile_error"] = f"{type(exc).__name__}: {exc}"[:400]
+        status["version_changed_since_start"] = bool(
+            status["compiled_version"] and running and status["compiled_version"] != running
+        )
+        status["world_reset_required"] = bool(
+            status["version_changed_since_start"] and status["reset_on_bible_change"]
+        )
+        return status
+
+    async def _v1_persona_bible(self, request: web.Request) -> web.Response:
+        return ok(self._bible_status(), request=request)
+
+    async def _v1_persona_bible_validate(self, request: web.Request) -> web.Response:
+        """Compile the on-disk bible without touching anything (no write, no reload)."""
+        status = self._bible_status()
+        result = {
+            "ok": bool(status["exists"]) and not status["compile_error"],
+            "path": status["path"],
+            "bytes": status["bytes"],
+            "sha256": status["sha256"],
+            "compiled_version": status["compiled_version"],
+            "running_version": status["running_version"],
+            "error": status["compile_error"],
+            "version_changed_since_start": status.get("version_changed_since_start", False),
+            "world_reset_required": status.get("world_reset_required", False),
+            "world_reset_warning": status["world_reset_warning"],
+            "backup_dir": status["backup_dir"],
+        }
+        return ok(result, request=request)
+
+    async def _v1_persona_bible_apply(self, request: web.Request) -> web.Response:
+        """Apply the on-disk bible: back it up, recompile the persona, report the reset risk.
+
+        Dangerous action → requires ``{"confirm": "apply_bible"}`` (same rule as reset /
+        reinitialize). The world itself is **not** rebuilt here: a version change is
+        exactly the case D19 guards, so the operator gets ``world_reset_required`` and the
+        honest warning instead of a silent reseed.
+        """
+        body = await read_json(request)
+        if str(body.get("confirm", "")) != "apply_bible":
+            raise conflict(
+                '应用档案需要确认：{"confirm": "apply_bible"}', code="persona.confirm_required"
+            )
+        status = self._bible_status()
+        if not status["exists"]:
+            raise not_found("人物档案不存在", code="persona.bible_missing")
+        if status["compile_error"]:
+            raise unprocessable(
+                f"人物档案编译失败：{status['compile_error']}", code="persona.compile_failed"
+            )
+        path = Path(status["path"])
+        backup_dir = Path(status["backup_dir"])
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        backup = backup_dir / ("character_bible-{}.md".format(time.strftime("%Y%m%d-%H%M%S")))
+        shutil.copy2(path, backup)
+
+        from app.character.persona import Persona
+        from app.sandbox.bible import BibleCompiler
+        from app.sandbox.persona import PERSONA_PROMPT_SCHEMA, build_persona_payload
+
+        new_bible = BibleCompiler(str(path)).compile()
+        payload = build_persona_payload(new_bible)
+        await self._bot.personas.save(Persona.model_validate(payload))
+        await self._bot.character.personas.load()
+        store = self._bot.sandbox.store
+        await store.state_set("persona_synced_version", new_bible.version)
+        await store.state_set("persona_prompt_schema", str(PERSONA_PROMPT_SCHEMA))
+        old_version = status["running_version"]
+        return ok(
+            {
+                "applied": True,
+                "path": status["path"],
+                "backup_path": str(backup),
+                "backup_sha256": hashlib.sha256(backup.read_bytes()).hexdigest(),
+                "old_version": old_version,
+                "new_version": new_bible.version,
+                "version_changed": old_version != new_bible.version,
+                "persona_name": str(payload.get("identity", {}).get("name", "") or ""),
+                "world_reset_required": bool(
+                    old_version != new_bible.version
+                    and self._bot.config.sandbox.reset_on_bible_change
+                ),
+                "world_reset_warning": status["world_reset_warning"],
+                "note": (
+                    "人设已按新档案重编译并热加载；沙盒世界的空间/动作仍来自启动时的档案，"
+                    "要完全生效需要重启（版本变化可能触发世界重置，请先备份 data/catoobot.db）。"
+                ),
+            },
+            request=request,
+        )
 
     async def _v1_character_state_patch(self, request: web.Request) -> web.Response:
         """更新角色状态字段（mood/energy/activity/…；未知字段 422）。"""
@@ -468,7 +615,16 @@ class DomainApiRoutes(SocialApiRoutes, WebContext):
                 raise unavailable("角色生命周期管理器不可用，无法重置", code="world.not_running")
             result: dict[str, Any] = await lifecycle.reset_character(confirm=True)
             if not result.get("ok"):
-                raise conflict(f"重置失败：{result.get('reason') or '未知原因'}", code="world.busy")
+                # D26：用户看到的是人话 + 正确做法，不是 `offline_maintenance_required`
+                # 这类裸原因码；机器码仍随 detail 返回，程序照旧可用。
+                from app.maintenance.user_text import reset_failure_payload
+
+                failure = reset_failure_payload(str(result.get("reason") or ""))
+                raise conflict(
+                    failure["user_readable"],
+                    code="world.offline_maintenance_required",
+                    detail=failure,
+                )
             return ok({"done": True, "action": action, "detail": result}, request=request)
         else:  # reinitialize
             await sandbox.reinitialize()
@@ -647,16 +803,30 @@ class DomainApiRoutes(SocialApiRoutes, WebContext):
         return ok(await self._memory_admin.retrieval_debug(query, scope_key), request=request)
 
     async def _v1_session_clear(self, request: web.Request) -> web.Response:
-        """清空某个会话的上下文（旧版 /api/sessions/clear 的等价物）。"""
+        """清空某个**QQ 侧**会话的上下文（旧版 /api/sessions/clear 的等价物）。
+
+        通道白名单（Chief 2026-11-26 拍板，审计 2026-11-26）：只接受 ``private:``
+        / ``group:``。本机第一方那段走 ``POST /chat/first-party/clear``——那一路
+        的会话 id 由服务端按当前主人算出来，调用方指定不了。整站只有一个 WebUI
+        账号，所以判定的是"哪条通道"，不是"哪个账号"。
+        """
         session_id = str(request.match_info["session_id"])
         body = await read_json(request, required=False)
+        if not is_qq_session(session_id):
+            raise not_found(
+                "这一段对话不在「消息」里：本机那段请到「聊天」页里清空",
+                code="session.channel_not_allowed",
+            )
         if body.get("confirm") != "clear":
             raise conflict(
                 "清空会话上下文会让她忘掉这段对话，请带 confirm=clear 再试",
                 code="session.confirm_required",
             )
-        await self._admin.clear_session(session_id)
-        return ok({"cleared": True, "session_id": session_id}, request=request)
+        try:
+            replay = await self._admin.clear_session(session_id)
+        except SessionChannelNotAllowed as exc:
+            raise not_found(exc.message, code=exc.code) from exc
+        return ok({"cleared": True, "session_id": session_id, "replay": replay}, request=request)
 
     # ------------------------------------------------- 行为调试（v0.8 迁移）
 
@@ -750,6 +920,12 @@ class DomainApiRoutes(SocialApiRoutes, WebContext):
         app.router.add_patch(f"{API_PREFIX}/character", wrap(self._v1_character_patch))
         app.router.add_get(f"{API_PREFIX}/character/state", wrap(self._v1_character_state))
         app.router.add_patch(f"{API_PREFIX}/character/state", wrap(self._v1_character_state_patch))
+        # V35-04 gate C：档案（身份的唯一权威）状态 / 编译校验 / 一键应用
+        app.router.add_get(f"{API_PREFIX}/persona/bible", wrap(self._v1_persona_bible))
+        app.router.add_post(
+            f"{API_PREFIX}/persona/bible/validate", wrap(self._v1_persona_bible_validate)
+        )
+        app.router.add_post(f"{API_PREFIX}/persona/bible/apply", wrap(self._v1_persona_bible_apply))
         app.router.add_get(f"{API_PREFIX}/world", wrap(self._v1_world))
         # Phase 6A：世界活动（Episode）—— **只读**，最近 ≤10 条（§三十六/§三十七）
         app.router.add_get(f"{API_PREFIX}/world/activity", wrap(self._v1_world_activity))

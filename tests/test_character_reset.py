@@ -100,27 +100,24 @@ class TestExtendedReset:
             assert table in CHARACTER_TABLES, f"{table} 不在重置清单"
         assert "social_engagement" in CHARACTER_SETTINGS
 
-    async def test_reset_wipes_character_and_keeps_platform(self, tmp_path) -> None:  # type: ignore[no-untyped-def]
+    async def test_reset_refuses_unclosed_ownership_and_preserves_platform(self, tmp_path):
         db = await make_db(tmp_path)
         try:
             await seed_old_character(db)
-            manager = CharacterLifecycleManager(db, backup_dir=tmp_path / "backup")
+            manager = CharacterLifecycleManager(
+                db, backup_dir=tmp_path / "backup", offline_maintenance=True
+            )
+            tables = (*CHARACTER_TABLES, "users", "settings", "sticker_assets")
+            before = {
+                table: await count(db, f'SELECT COUNT(*) AS n FROM "{table}"') for table in tables
+            }
             result = await manager.reset_character(confirm=True)
-            assert result["ok"] is True
-
-            assert await count(db, "SELECT COUNT(*) AS n FROM memories") == 0
-            assert await count(db, "SELECT COUNT(*) AS n FROM relationships") == 0
-            assert await count(db, "SELECT COUNT(*) AS n FROM character_states") == 0
-            assert await count(db, "SELECT COUNT(*) AS n FROM topics") == 0
-            assert await count(db, "SELECT COUNT(*) AS n FROM behavior_events") == 0
-            assert await count(db, "SELECT COUNT(*) AS n FROM social_observations") == 0
-            assert await count(db, "SELECT COUNT(*) AS n FROM reply_outcomes") == 0
-            assert await count(db, "SELECT COUNT(*) AS n FROM expression_patterns") == 0
-            assert await count(db, "SELECT COUNT(*) AS n FROM shared_experiences") == 0
-            assert await count(db, "SELECT COUNT(*) AS n FROM sandbox_state") == 0
-            # §42: platform/user identity survives
-            assert await count(db, "SELECT COUNT(*) AS n FROM users") == 1
-            assert await count(db, "SELECT COUNT(*) AS n FROM settings") == 1  # api_token
+            assert result["ok"] is False
+            assert result["reason"] == "ownership_or_runtime_closure_unresolved"
+            assert result["removed"] == {}
+            assert {
+                table: await count(db, f'SELECT COUNT(*) AS n FROM "{table}"') for table in tables
+            } == before
         finally:
             await db.close()
 
@@ -128,8 +125,14 @@ class TestExtendedReset:
         """§45: 非 global_asset 的角色表情必须隔离。"""
         db = await make_db(tmp_path)
         try:
-            await seed_old_character(db)
-            manager = CharacterLifecycleManager(db, backup_dir=tmp_path / "backup")
+            await db.execute(
+                "INSERT INTO sticker_assets (id, origin, scope, created_at, updated_at)"
+                " VALUES ('c1', 'user_message', 'character', 1, 1),"
+                " ('g1', 'manual_import', 'global', 1, 1)"
+            )
+            manager = CharacterLifecycleManager(
+                db, backup_dir=tmp_path / "backup", offline_maintenance=True
+            )
             result = await manager.reset_character(confirm=True)
             assert result["removed"].get("sticker_assets(character)") == 1
             assert await count(db, "SELECT COUNT(*) AS n FROM sticker_assets") == 1

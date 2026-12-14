@@ -42,6 +42,15 @@ class SpaceSystem:
     def all(self) -> list[SpaceNode]:
         return list(self._spaces.values())
 
+    def ids(self) -> set[str]:
+        """The spaces this *live* world actually has (V35-03 D15).
+
+        The compiled seed and the running world can disagree — a restored
+        snapshot may predate a space the bible declares — so anything that names
+        a space has to be checked against this set, never against the seed.
+        """
+        return set(self._spaces)
+
     def get(self, space_id: str) -> SpaceNode | None:
         return self._spaces.get(space_id)
 
@@ -132,7 +141,13 @@ class ObjectSystem:
         return [obj for obj in self._objects.values() if obj.space_id == space_id]
 
     def apply_effect(self, effect_key: str, delta: float) -> None:
-        """`object:<id>.<field>` effects from action completions."""
+        """`object:<id>.<field>` effects from action completions.
+
+        V35-03 D20: a field that declares a domain (``state_bounds``) is clamped
+        to it. 扔垃圾 is ``-1.0`` while the bag fills ``+0.05/+0.15``, so without a
+        domain the fill ratio drifts negative forever (-16.05 in production) and
+        every ``[0, 1]`` assertion downstream is permanently false.
+        """
         _, _, rest = effect_key.partition(":")
         object_id, _, field = rest.partition(".")
         obj = self._objects.get(object_id)
@@ -141,8 +156,12 @@ class ObjectSystem:
         current = obj.state.get(field, 0.0)
         if isinstance(current, bool):
             obj.state[field] = bool(delta)
-        else:
-            obj.state[field] = round(float(current) + delta, 4)
+            return
+        value = float(current) + delta
+        bounds = obj.state_bounds.get(field)
+        if bounds and len(bounds) >= 2:
+            value = min(float(bounds[1]), max(float(bounds[0]), value))
+        obj.state[field] = round(value, 4)
 
 
 class InventorySystem:

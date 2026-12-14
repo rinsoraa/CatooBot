@@ -22,6 +22,52 @@ import type {
 
 export type { CharacterPayload, CharacterState } from '@/types/domain'
 
+/** 人物档案状态（身份的唯一权威；V35-04 gate C）。 */
+export interface PersonaBibleStatus {
+  path: string
+  relative_path: string
+  exists: boolean
+  bytes: number
+  sha256: string
+  mtime: number
+  compiled_version: string
+  compile_error: string
+  running_version: string
+  reset_on_bible_change: boolean
+  backup_dir: string
+  world_reset_warning: string
+  version_changed_since_start?: boolean
+  world_reset_required?: boolean
+}
+
+export interface PersonaBibleValidation {
+  ok: boolean
+  path: string
+  bytes: number
+  sha256: string
+  compiled_version: string
+  running_version: string
+  error: string
+  version_changed_since_start: boolean
+  world_reset_required: boolean
+  world_reset_warning: string
+  backup_dir: string
+}
+
+export interface PersonaBibleApplyResult {
+  applied: boolean
+  path: string
+  backup_path: string
+  backup_sha256: string
+  old_version: string
+  new_version: string
+  version_changed: boolean
+  persona_name: string
+  world_reset_required: boolean
+  world_reset_warning: string
+  note: string
+}
+
 export const worldApi = {
   character() {
     return api.get<CharacterPayload>('/character')
@@ -128,6 +174,27 @@ export const worldApi = {
     return api.post<{ ok: boolean; reason?: string; phase?: string }>(`/world/control/${action}`, {
       confirm,
     })
+  },
+
+  /**
+   * 人物档案（身份的唯一权威）状态：路径 / 字节数 / mtime / 编译版本 / 运行版本。
+   * 只读 —— 不改档案、不重载。
+   */
+  bibleStatus() {
+    return api.get<PersonaBibleStatus>('/persona/bible')
+  },
+
+  /** 编译校验：只编译磁盘上的档案，不写盘、不重载（失败即 fail-closed）。 */
+  validateBible() {
+    return api.post<PersonaBibleValidation>('/persona/bible/validate')
+  },
+
+  /**
+   * 一键应用档案：先备份 → 重编译 → 热加载人设。
+   * `world_reset_required` 为真时前端必须先显示“可能重置世界”的提示与备份路径。
+   */
+  applyBible() {
+    return api.post<PersonaBibleApplyResult>('/persona/bible/apply', { confirm: 'apply_bible' })
   },
 }
 

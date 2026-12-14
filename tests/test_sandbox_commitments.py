@@ -70,7 +70,13 @@ async def promise(  # type: ignore[no-untyped-def]
 ):
     """The production path: a verified fact carrying explicit arrangement material."""
     person = runtime.persons.for_qq(qq).person_id
-    metadata: dict[str, object] = {"time_hint": hint, "target_activity": activity}
+    metadata: dict[str, object] = {
+        "time_hint": hint,
+        "target_activity": activity,
+        # R-23: 生产路径上每条事实都带"发生在哪个受众里"（runtime.qq_audience）；
+        # 这个夹具原先缺这一格，于是承诺没有受众证明、只能靠"无受众也渲染"才可见。
+        "audience": {"kind": "private", "user_id": str(qq)},
+    }
     if kind:
         metadata["commitment_kind"] = kind
     return await runtime.apply_social_interaction(
@@ -703,7 +709,11 @@ class TestPromptSurfaces:
                 runtime, "9032", "明天帮我看看电脑", activity="", interaction_type="promise_made"
             )
             payload = (
-                await runtime.cognitive_context(query="你今晚还来吗", relationship_target="9031")
+                await runtime.cognitive_context(
+                    query="你今晚还来吗",
+                    relationship_target="9031",
+                    audience={"kind": "private", "user_id": "9031"},
+                )
             ).as_prompt_payload()
             commitments = payload["commitments"]
             assert len(commitments) == 1  # §31: only the current speaker's promises

@@ -91,23 +91,6 @@ class MemoryCandidateBuilder:
         if spec is None:
             return []
         memory_type, scope, content, identity, confidence = spec
-        provenance = {}
-        if experience.kind is ExperienceKind.shared_activity:
-            provenance = {
-                "person_id": str(experience.metadata.get("person_id", "")),
-                "name": str(experience.metadata.get("name", "")),
-                "activity": str(experience.metadata.get("activity", "")),
-                "duration_minutes": float(experience.metadata.get("duration_minutes", 0.0) or 0.0),
-                "commitment_id": str(experience.metadata.get("commitment_id", "")),
-                "action_id": str(experience.metadata.get("action_id", "")),
-                "action_instance_id": str(experience.metadata.get("action_instance_id", "")),
-                # §10.2 §15: audit link back to the persisted episode (never
-                # used for dedupe — that stays on dedupe_key)
-                "episode_key": experience.episode_key
-                or MemoryCandidateBuilder._episode_fallback(
-                    experience.metadata, experience.correlation_id or experience.id
-                ),
-            }
         candidate = MemoryCandidate(
             candidate_id=f"cand_{uuid.uuid4().hex[:12]}",
             character_id=experience.character_id,
@@ -123,9 +106,78 @@ class MemoryCandidateBuilder:
             created_at=now,
             observed_at=experience.timestamp,
             reason_code=experience.kind.value,
-            provenance=provenance,
+            provenance={
+                **self._provenance(experience),
+                **(
+                    {
+                        "audience_v1": experience.metadata["audience_v1"],
+                        "actors": list(experience.actors),
+                        # R-30: the gate compares the row's person with the proof's owner,
+                        # so the pair travels with the proof, not only with social kinds.
+                        "person_id": str(
+                            experience.metadata["audience_v1"].get("person_id", "") or ""
+                        ),
+                    }
+                    if experience.metadata.get("audience_v1")
+                    else {}
+                ),
+            },
         )
         return [candidate]
+
+    @staticmethod
+    def _provenance(experience: ExperienceRecord) -> dict[str, Any]:
+        """社交类经历的溯源字段（R-14：关系变更也必须带 ``person_id``）。
+
+        以前只有 ``shared_activity`` 建 provenance，``relationship_changed`` 是空字典：
+        候选的 dedupe_key 里有人，记忆行的 ``provenance.person_id`` 却没有，
+        于是按人打分读到的永远是空串——"记得，但按人调不出来"。
+
+        这里只搬运**事件载荷里真实存在**的字段。关系变更的载荷目前只有
+        ``person_id / relation_type / interaction_type / fields``（被改的字段名），
+        **没有变更前后的值**；所以审计能回答"哪些字段变了"，回答不了"从什么变成什么"。
+        补齐"变更前后值"需要事件层加字段，属于后续项，不在这里凭空造。
+        """
+        meta = experience.metadata
+        if experience.kind is ExperienceKind.shared_activity:
+            return {
+                "person_id": str(meta.get("person_id", "")),
+                "name": str(meta.get("name", "")),
+                "activity": str(meta.get("activity", "")),
+                "duration_minutes": float(meta.get("duration_minutes", 0.0) or 0.0),
+                "commitment_id": str(meta.get("commitment_id", "")),
+                "action_id": str(meta.get("action_id", "")),
+                "action_instance_id": str(meta.get("action_instance_id", "")),
+                # R-17：共同经历必须绑人 → actors 让"没有 person_id 但边上有人"也能 fail-closed
+                "actors": [str(actor) for actor in (experience.actors or []) if str(actor)],
+                # §10.2 §15: audit link back to the persisted episode (never
+                # used for dedupe — that stays on dedupe_key)
+                "episode_key": experience.episode_key
+                or MemoryCandidateBuilder._episode_fallback(
+                    meta, experience.correlation_id or experience.id
+                ),
+            }
+        if experience.kind is ExperienceKind.relationship_changed:
+            provenance: dict[str, Any] = {
+                "person_id": str(meta.get("person_id", "")),
+                "name": str(meta.get("name", "")),
+                "relation_type": str(meta.get("relation_type", "")),
+                "interaction_type": str(meta.get("interaction_type", "")),
+                "changed_fields": list(meta.get("fields", []) or []),
+                # R-17：受众判定要看"这条经历里还有谁"。没有 person_id 时，
+                # 只要 actors 里有别人就必须 fail-closed（不许进群、不许进第三人私聊）。
+                "actors": [str(actor) for actor in (experience.actors or []) if str(actor)],
+                "episode_key": experience.episode_key
+                or MemoryCandidateBuilder._episode_fallback(
+                    meta, experience.correlation_id or experience.id
+                ),
+            }
+            # 载荷将来若带上变更前后值，这里原样透传（现在没有，不编造）。
+            for key in ("stage_before", "stage_after"):
+                if key in meta and meta[key] is not None:
+                    provenance[key] = meta[key]
+            return provenance
+        return {}
 
     @staticmethod
     def _episode_fallback(meta: dict[str, Any], chain: str) -> str:
@@ -235,7 +287,12 @@ class MemoryCandidateBuilder:
                 f"与某人的关系发生了变化（{meta.get('interaction_type', '')}）"
                 if not meta.get("name")
                 else f"与{meta.get('name')}的关系发生了变化",
-                f"relationship:{person}",
+                # R-14: 关系是**一个人一条当前事实**，所以 identity 的"身份段"只到 person，
+                # 变化内容作为值段（chain）——同一 person 的第二次变更于是不撞 dedupe_key，
+                # 而是走 supersede（旧行 retired、新行 active），关系历史才留得住。
+                # 拆成 `relationship:{person}:{chain}` 是因为 _supersede_previous() 取
+                # rsplit(":", 1)[0] 作身份前缀，正好对齐到 `relationship:{person}`。
+                f"relationship:{person}:{chain}",
                 0.85,
             )
         if kind is ExperienceKind.shared_activity:
@@ -488,20 +545,42 @@ class SandboxMemoryStore:
         )
         return row is not None
 
-    async def _supersede_previous(self, candidate: MemoryCandidate) -> int | None:
-        """A changed semantic fact retires its predecessor (§17).
+    #: 只有"当前状态型"身份才会退休前一条：关系（一个人只有一条当前关系事实）。
+    #: ``shared:*`` 这类"每次都是一件事"的身份**不**退休——两次真实活动是两条记忆。
+    _SUPERSEDING_IDENTITY_PREFIXES = ("relationship:",)
 
-        Identity = dedupe_key without the value suffix, e.g. the previous
-        ``project:<id>:0.5`` fact when ``project:<id>:0.75`` arrives.
+    def _supersede_prefix(self, candidate: MemoryCandidate) -> str | None:
+        """这次写入该退休哪一类前驱（决定 supersede，而非 dedupe）。
+
+        - 语义/世界事实：身份 = dedupe_key 去掉末段值（``project:<id>:0.75`` 退休 ``:0.5``）；
+        - **关系**：身份 = ``relationship:<person>``，值段是 chain。同一 person 的第二次变更
+          因此不撞 dedupe_key（不会 dedupe 掉），而是退休上一条、留下新一条——
+          R-14 要的"变更历史可审计"就落在这里。
+        - 其余（含 ``shared:*`` 与以 chain 结尾的行为类身份）一律不退休。
         """
-        if candidate.memory_type not in (MemoryType.world_fact, MemoryType.semantic):
+        parts = candidate.dedupe_key.split("|", 2)
+        if len(parts) != 3:
             return None
-        prefix = candidate.dedupe_key.rsplit(":", 1)[0]
-        if prefix == candidate.dedupe_key:
+        character, memory_type, identity = parts
+        if candidate.memory_type in (MemoryType.world_fact, MemoryType.semantic):
+            if ":" not in identity:
+                return None
+            return f"{character}|{memory_type}|{identity.rsplit(':', 1)[0]}"
+        if identity.startswith(self._SUPERSEDING_IDENTITY_PREFIXES):
+            segments = identity.split(":")
+            if len(segments) < 3:
+                return None
+            return f"{character}|{memory_type}|{segments[0]}:{segments[1]}"
+        return None
+
+    async def _supersede_previous(self, candidate: MemoryCandidate) -> int | None:
+        """A changed current-state fact retires its predecessor (§17, R-14)."""
+        prefix = self._supersede_prefix(candidate)
+        if prefix is None or prefix == candidate.dedupe_key:
             return None
         rows = await self._db.fetchall(
             "SELECT id FROM memories WHERE character_id = ? AND status = 'active'"
-            " AND dedupe_key LIKE ? AND dedupe_key <> ?",
+            " AND dedupe_key LIKE ? AND dedupe_key <> ? ORDER BY id",
             (candidate.character_id, f"{prefix}:%", candidate.dedupe_key),
         )
         if not rows:

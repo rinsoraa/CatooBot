@@ -158,6 +158,11 @@ class TestStickers:
                 "sticker_id",
                 "file",
                 "file_name",
+                "display_name",
+                "description",
+                "usage_scenes",
+                "usage_labels",
+                "scene_tags",
                 "preview_url",
                 "emotion",
                 "emotion_tags",
@@ -178,8 +183,9 @@ class TestStickers:
             assert item["safety_status"] == "ok"
             assert item["created_at"]
             assert item["valid"] is True
-            # 没有可服务贴纸文件的真实路由 → 诚实返回 null，不伪造
-            assert item["preview_url"] is None
+            # 2026-12-12：preview_url 从"恒为 null"改成真路由（同源、走登录 cookie）。
+            # 表情得能在界面上选出来，前端需要一个真能取到字节的地址。
+            assert item["preview_url"] == f"/api/v1/stickers/{sticker_id}/image"
 
     async def test_sticker_filters_and_paging(self, tmp_path) -> None:  # type: ignore[no-untyped-def]
         async with v1_server(tmp_path) as (client, bot, _server):
@@ -243,18 +249,52 @@ class TestStickers:
             assert status == 400
             assert error_code(payload) == "media.action_unknown"
 
+    async def test_sticker_reindex_reports_rejected_files(self, tmp_path) -> None:  # type: ignore[no-untyped-def]
+        """重扫回了哪些文件被拒、为什么——用户的东西不能凭空消失。
+
+        2026-12-12 示例朋友把一组图放进 ``data/stickers`` 点重扫，文件被挪进
+        ``rejected/`` 而库里是空的，页面一个字都没说。这条钉住回包里有分类与明细。
+        """
+        import os
+
+        stickers = tmp_path / "stickers"
+        stickers.mkdir()
+        (stickers / "shot.png").write_bytes(b"not-an-image-at-all")
+        async with v1_server(tmp_path) as (client, _bot, _server):
+            await _login(client)
+            status, payload = await client.post("/api/v1/stickers/reindex", body={})
+            assert status == 200
+            data = payload["data"]
+            assert data["rejected_reasons"] == {"not_an_image": 1}
+            assert data["rejected"] == [
+                {"file": "shot.png", "reason": "not_an_image", "moved": True}
+            ], "字段名是 file/reason（前端按这个读），不是 name"
+            assert data["scanned"] >= 1
+            assert os.path.isdir(stickers / "rejected"), "被拒文件要进 rejected/"
+
     async def test_sticker_reindex_shape(self, tmp_path) -> None:  # type: ignore[no-untyped-def]
         async with v1_server(tmp_path) as (client, _bot, _server):
             await _login(client)
             status, payload = await client.post("/api/v1/stickers/reindex", body={})
             assert status == 200
             data = payload["data"]
-            assert set(data) == {"scanned", "added", "updated", "removed", "state"}
+            assert set(data) == {
+                "scanned",
+                "added",
+                "updated",
+                "removed",
+                "rejected",
+                "rejected_reasons",
+                "state",
+            }
             assert data["scanned"] == 0
             assert data["removed"] == 0
             # scan() 不区分新增/重扫 → 诚实 null
             assert data["added"] is None
             assert data["updated"] is None
+            # 空目录：没有东西被拒，也不该编一个原因出来
+            assert data["rejected"] == []
+            assert data["rejected_reasons"] == {}
 
 
 class TestExpressions:

@@ -96,8 +96,21 @@ class Message:
 
     @property
     def text(self) -> str:
-        """Concatenated plain text of all text segments (non-text ignored)."""
-        return "".join(seg.text for seg in self._segments if isinstance(seg, TextSegment))
+        """Concatenated plain text of all text segments, plus card titles.
+
+        Non-text segments contribute nothing except ``json``/``xml`` cards, whose
+        readable title (``card_text``) is included so the character can "see" a
+        card instead of an empty message.
+        """
+        parts: list[str] = []
+        for seg in self._segments:
+            if isinstance(seg, TextSegment):
+                parts.append(seg.text)
+            else:
+                card_text = getattr(seg, "card_text", "")
+                if card_text:
+                    parts.append(card_text)
+        return "".join(parts)
 
     def is_mentioned(self, user_id: int | str) -> bool:
         """True if the message contains an @ targeting ``user_id`` (not @all)."""

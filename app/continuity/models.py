@@ -9,7 +9,9 @@ from __future__ import annotations
 
 from enum import Enum
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from app.continuity.scope import ContinuityContextEntry
 
 
 class OpenLoopType(str, Enum):  # noqa: UP042
@@ -198,3 +200,19 @@ class CharacterContinuityState(BaseModel):
     last_response_context: str = ""
     next_natural_direction: str = ""
     updated_at: float = 0.0
+    # Unlabelled legacy globals are retained for diagnostics, never prompt authority.
+    context_entries: list[ContinuityContextEntry] = Field(default_factory=list)
+
+    @field_validator("context_entries", mode="before")
+    @classmethod
+    def valid_context_entries(cls, value: object) -> list[ContinuityContextEntry]:
+        # Corrupt provenance is dropped, not the retained legacy diagnostic state.
+        if not isinstance(value, list):
+            return []
+        entries = []
+        for item in value[-128:]:
+            try:
+                entries.append(ContinuityContextEntry.model_validate(item))
+            except (TypeError, ValueError):
+                continue
+        return entries

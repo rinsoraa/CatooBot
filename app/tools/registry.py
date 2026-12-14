@@ -22,21 +22,37 @@ class ToolRegistry:
         self._log = logger or logging.getLogger("CatooBot.Tools")
         self._tools: dict[str, ToolBase] = {}
         self._enabled: dict[str, bool] = {}
+        #: Who *owns* each tool for release purposes ("builtin" / "plugin:<id>").
+        #: Deliberately separate from ``metadata.plugin`` (display attribution):
+        #: stopping a plugin must never delete a builtin tool it merely belongs to.
+        self._owner: dict[str, str] = {}
 
     # ---------------------------------------------------------------- write
 
-    def register(self, tool: ToolBase) -> None:
+    def register(
+        self,
+        tool: ToolBase,
+        *,
+        plugin: str | None = None,
+        owner: str = "builtin",
+    ) -> None:
         name = tool.metadata.name
         if name in self._tools:
             raise ToolError(f"Tool '{name}' is already registered")
+        # ``plugin`` is display attribution only; when omitted the caller has
+        # already set ``tool.metadata.plugin`` (builtins declare it per builder).
+        if plugin is not None:
+            tool.metadata.plugin = plugin
         self._tools[name] = tool
         self._enabled[name] = tool.metadata.enabled
+        self._owner[name] = owner
         self._log.info(
-            "[Tool] registered %s v%s (%s, risk=%s)",
+            "[Tool] registered %s v%s (%s, risk=%s, plugin=%s)",
             name,
             tool.metadata.version,
             tool.metadata.category,
             tool.metadata.risk_level,
+            tool.metadata.plugin,
         )
 
     def unregister(self, name: str) -> bool:
@@ -44,7 +60,34 @@ class ToolRegistry:
             return False
         del self._tools[name]
         self._enabled.pop(name, None)
+        self._owner.pop(name, None)
         return True
+
+    def unregister_owned_by(self, owner: str) -> list[str]:
+        """Drop every tool registered by ``owner``; returns the removed names.
+
+        Only exact owner matches are removed: builtins (``owner="builtin"``) are
+        never touched by plugin lifecycle, even when their ``metadata.plugin``
+        attribution names that plugin (V35-08 D-A).
+        """
+        removed = [
+            name
+            for name, current in self._owner.items()
+            if current == owner and name in self._tools
+        ]
+        for name in removed:
+            self.unregister(name)
+        if removed:
+            self._log.info("[Tool] released %d tool(s) owned by %s", len(removed), owner)
+        return removed
+
+    def names_owned_by(self, owner: str) -> list[str]:
+        """Tool names still owned by ``owner`` (verification / residual reporting)."""
+        return [
+            name
+            for name, current in self._owner.items()
+            if current == owner and name in self._tools
+        ]
 
     def enable(self, name: str, enabled: bool = True) -> bool:
         if name not in self._tools:

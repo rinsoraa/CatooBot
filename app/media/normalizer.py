@@ -23,6 +23,7 @@ from app.message.segment import (
     ImageSegment,
     MfaceSegment,
     Segment,
+    VideoSegment,
 )
 
 
@@ -98,6 +99,16 @@ class MessageMediaNormalizer:
                 source_type="qq_image",
                 url=segment.url or "",
                 file=segment.file or "",
+            )
+        # 4. video: 元信息（文件名/大小）+ 下载链接（url）。实测没有自带封面，
+        #    封面由「下载视频 → 抽帧第一帧」得到（片 3 第二步，可降级）。
+        if isinstance(segment, VideoSegment):
+            return MediaContent(
+                media_type="video",
+                source_type="qq_video",
+                url=segment.url or "",
+                file=segment.name or segment.file or "",
+                file_size=segment.file_size,
             )
         return None
 

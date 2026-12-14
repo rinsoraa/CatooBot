@@ -74,6 +74,19 @@ export interface SocialSessionRow {
 export interface SessionClearResult {
   cleared: boolean
   session_id: string
+  /**
+   * R-24：清会话时回放面也必须一起失效。`invalidated` 是被真正移除的条数，
+   * `replay_pending` 为 true 表示失效失败、回放已被拒展示（不是"没删"）。
+   * 私聊等没有回放面的会话会给 `skipped_reason`，不假装清理过。
+   */
+  replay?: {
+    session_id: string
+    group_id: string
+    message_ids: number
+    invalidated: number
+    replay_pending: boolean
+    skipped_reason?: string
+  }
 }
 
 export interface SocialSpaceRow {

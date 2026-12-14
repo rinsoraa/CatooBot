@@ -22,7 +22,7 @@ class OneBotTransport(Protocol):
 
     async def stop(self) -> None: ...
 
-    async def send(self, payload: dict[str, Any]) -> None: ...
+    async def send(self, payload: dict[str, Any]) -> int: ...
 
     async def reconnect(self, on_event: Any) -> None: ...
 
@@ -37,6 +37,7 @@ class ServerTransport:
         logger: Any = None,
         manage_lifecycle: bool = False,
         fallback: Any = None,
+        baseline: Any = None,
     ) -> None:
         self._server = server
         self._api = BotApi(server)
@@ -44,6 +45,7 @@ class ServerTransport:
         self._on_event = None
         #: non-message events (notice/meta/request) keep their existing path
         self._fallback = fallback
+        self._baseline = baseline
         #: the gateway's connect/disconnect hooks (Phase 13.1 §22)
         self._on_connected: Any = None
         self._on_disconnected: Any = None
@@ -92,8 +94,10 @@ class ServerTransport:
         if self._manage_lifecycle and not self.connected:
             await self._server.start()
 
-    async def send(self, payload: dict[str, Any]) -> None:
+    async def send(self, payload: dict[str, Any]) -> int:
         """OneBot-shaped payload → the existing API client (text + target)."""
+        if self._baseline is not None:
+            self._baseline.check_outbound(payload)
         text = "".join(
             str((segment.get("data") or {}).get("text", ""))
             for segment in payload.get("message", [])
@@ -101,7 +105,7 @@ class ServerTransport:
         )
         group_id = str(payload.get("group_id", "") or "")
         user_id = str(payload.get("user_id", "") or "")
-        await self._api.send_msg(
+        return await self._api.send_msg(
             text,
             user_id=int(user_id) if user_id else None,
             group_id=int(group_id) if group_id else None,
@@ -109,9 +113,46 @@ class ServerTransport:
 
     async def _dispatch(self, event: Any) -> None:
         """Messages go to the gateway; everything else keeps the old handling."""
+        if self._baseline is not None and not self._baseline.admits(event):
+            return  # no fallback, generation, media or side effects for denied events
         if str(getattr(event, "post_type", "")) != "message":
             if self._fallback is not None:
                 await self._fallback(event)
             return
         if self._on_event is not None:
             await self._on_event(event)
+
+
+def delivery_for_transport(transport: Any, logger: Any = None) -> Any:
+    """Adapt this transport to the existing B2 sender, not a second send loop."""
+    from types import SimpleNamespace
+
+    from app.message.message import Message
+    from app.response.delivery import MessageDelivery
+
+    class SendAPI:
+        async def send_private_msg(self, user_id: int, text: str | Message) -> Any:
+            return await transport.send(
+                {
+                    "message_type": "private",
+                    "user_id": str(user_id),
+                    "message": (
+                        Message.text_message(text) if isinstance(text, str) else text
+                    ).to_onebot(),
+                }
+            )
+
+        async def send_group_msg(self, group_id: int, text: str | Message) -> Any:
+            return await transport.send(
+                {
+                    "message_type": "group",
+                    "group_id": str(group_id),
+                    "message": (
+                        Message.text_message(text) if isinstance(text, str) else text
+                    ).to_onebot(),
+                }
+            )
+
+    return MessageDelivery(
+        SimpleNamespace(api=SendAPI(), metrics=SimpleNamespace(inc=lambda *_: None)), logger=logger
+    )

@@ -91,7 +91,7 @@ async def test_normal_character_turn_blocks_explicit_non_action_wood(tmp_path, m
         spy = SpyAgent()
         chat.runtime.agent = spy
         reply = await chat.runtime.respond(
-            "private:p3", "p3-user", message, turn_origin=TurnOrigin.USER
+            "private:20001", "20001", message, turn_origin=TurnOrigin.USER
         )
         assert spy.control_calls == [] and spy.run_calls == []
         assert chat.tools.executor.traces == []

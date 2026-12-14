@@ -59,7 +59,11 @@ from pathlib import Path
 from typing import Any
 
 from app.config.settings import PROJECT_ROOT
-from app.sandbox.lifecycle import CHARACTER_SETTINGS, CHARACTER_TABLES
+from app.sandbox.lifecycle import (
+    CHARACTER_SETTINGS,
+    CHARACTER_TABLES,
+    default_backup_dir,
+)
 
 logger = logging.getLogger("CatooBot.Sandbox.Transfer")
 
@@ -142,15 +146,15 @@ class CharacterDataTransfer:
         tables: tuple[str, ...] = CHARACTER_TABLES,
         settings_keys: tuple[str, ...] = CHARACTER_SETTINGS,
         backup_dir: str | Path | None = None,
+        offline_maintenance: bool = False,
     ) -> None:
         self._db = database
+        self._offline_maintenance = offline_maintenance is True
         self._clock = clock
         self._bible_hash = bible_hash
         self._tables = tuple(tables)
         self._settings_keys = tuple(settings_keys)
-        self._backup_dir = (
-            Path(backup_dir) if backup_dir else (PROJECT_ROOT / "data" / "character_reset_backup")
-        )
+        self._backup_dir = Path(backup_dir) if backup_dir else default_backup_dir(database)
 
     # ------------------------------------------------------------ collecting
 
@@ -421,13 +425,20 @@ class CharacterDataTransfer:
         if not confirm:
             return {"ok": False, "reason": "confirmation_required"}
 
-        # Reversibility: archive the current character data first.
+        if not self._offline_maintenance:
+            return {"ok": False, "reason": "offline_maintenance_required"}
+        # Never call the destructive transaction unless a verified archive exists.
         from app.sandbox.lifecycle import CharacterLifecycleManager
 
         lifecycle = CharacterLifecycleManager(
-            self._db, clock=self._clock, backup_dir=self._backup_dir
+            self._db,
+            clock=self._clock,
+            backup_dir=self._backup_dir,
+            offline_maintenance=True,
         )
         backup_path = await lifecycle.backup()
+        if backup_path is None:
+            return {"ok": False, "reason": "backup_failed"}
 
         # One transaction: wipe + insert; a bad row rolls the whole thing back.
         written = await self._db.run_in_transaction(
@@ -536,10 +547,15 @@ def main(argv: list[str] | None = None) -> int:
     inspect = sub.add_parser("inspect", help="verify a package without touching any database")
     inspect.add_argument("file")
     import_ = sub.add_parser(
-        "import", help="import a package (dry-run by default; --confirm writes)"
+        "import", help="preview a package, or import with confirmation during offline maintenance"
     )
     import_.add_argument("file")
-    import_.add_argument("--confirm", action="store_true", help="actually write")
+    import_.add_argument("--confirm", action="store_true", help="confirm an offline import")
+    import_.add_argument(
+        "--offline-maintenance",
+        action="store_true",
+        help="assert all Bot and desktop processes using the database are stopped",
+    )
     args = parser.parse_args(argv)
 
     if args.action == "inspect":
@@ -550,12 +566,22 @@ def main(argv: list[str] | None = None) -> int:
     from app.config.settings import load_config
     from app.database.database import Database
 
+    offline_write = bool(args.action == "import" and args.confirm)
+    if offline_write:
+        from app.maintenance.reset import process_guard
+
+        if not args.offline_maintenance or process_guard(PROJECT_ROOT):
+            print(json.dumps({"ok": False, "reason": "offline_maintenance_required"}))
+            return 1
+
     async def run() -> int:
         config = load_config()
         database = Database(config.database)
         await database.connect()
         try:
-            return await CharacterDataTransfer(database)._cli(args)
+            return await CharacterDataTransfer(database, offline_maintenance=offline_write)._cli(
+                args
+            )
         finally:
             await database.close()
 

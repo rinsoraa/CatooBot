@@ -30,6 +30,19 @@ def photo(sha: str = "a" * 64, url: str = "https://x/photo.jpg") -> MediaContent
     return MediaContent(media_type="image", source_type="qq_image", url=url, sha256=sha)
 
 
+async def remember_photo(manager, *, scope: str = "user", ref: str = "7", entries=None):
+    """D30 contract: a remote photo is remembered only when explicitly trusted
+    **and** the audience matches the boundary being written."""
+    return await record_image_memories(
+        manager,
+        scope=scope,
+        ref=ref,
+        entries=entries if entries is not None else [(photo(), rich())],
+        trusted=True,
+        audience_scope=f"{scope}:{ref}",
+    )
+
+
 async def make_manager(tmp_path):  # type: ignore[no-untyped-def]
     db = Database(DatabaseConfig(url=f"sqlite:///{tmp_path / 'imgmem.db'}"))
     await db.connect()
@@ -69,12 +82,24 @@ class TestAdmission:
 
 
 class TestWritePath:
+    async def test_remote_photo_is_refused_by_default(self, tmp_path) -> None:
+        """默认拒绝必须继续被证明：受信任路径全绿，不等于没有这道门。"""
+        manager, db = await make_manager(tmp_path)
+        try:
+            assert (
+                await record_image_memories(
+                    manager, scope="user", ref="7", entries=[(photo(), rich())]
+                )
+                is None
+            )
+            assert await manager.list_memories(scope_key="user:7") == []
+        finally:
+            await db.close()
+
     async def test_a_rich_photo_becomes_one_vision_memory(self, tmp_path) -> None:
         manager, db = await make_manager(tmp_path)
         try:
-            stored = await record_image_memories(
-                manager, scope="user", ref="7", entries=[(photo(), rich())]
-            )
+            stored = await remember_photo(manager)
             assert stored is not None and stored.source == "vision"
             assert stored.layer == "episodic" and stored.category == "event"
             assert stored.content.startswith("看过一张图片") and "在吗" in stored.content
@@ -91,7 +116,7 @@ class TestWritePath:
                 (photo(sha=f"{i}" * 64), rich(f"第{i}张的摘要", ocr_text=[f"文字{i}"]))
                 for i in range(1, 4)
             ]
-            stored = await record_image_memories(manager, scope="user", ref="7", entries=entries)
+            stored = await remember_photo(manager, entries=entries)
             assert stored is not None
             assert "看过 3 张图片" in stored.content
             assert all(f"第{i}张的摘要" in stored.content for i in (1, 2, 3))
@@ -104,9 +129,7 @@ class TestWritePath:
         manager, db = await make_manager(tmp_path)
         try:
             for _ in range(2):
-                await record_image_memories(
-                    manager, scope="user", ref="7", entries=[(photo(), rich())]
-                )
+                await remember_photo(manager)
             memories = await manager.list_memories(scope_key="user:7")
             assert len(memories) == 1  # the fingerprint makes the content identical
         finally:
@@ -135,12 +158,7 @@ class TestWritePath:
     async def test_scopes_stay_isolated_and_the_memory_is_recallable(self, tmp_path) -> None:
         manager, db = await make_manager(tmp_path)
         try:
-            await record_image_memories(
-                manager,
-                scope="user",
-                ref="7",
-                entries=[(photo(), rich("桌上有一罐可乐和一本书"))],
-            )
+            await remember_photo(manager, entries=[(photo(), rich("桌上有一罐可乐和一本书"))])
             mine = await manager.retrieve_for_session("private:7", "那张图里有什么可乐吗")
             assert any("可乐" in memory.content for memory in mine)
             theirs = await manager.retrieve_for_session("private:8", "可乐")
@@ -154,7 +172,7 @@ class TestWebuiFilter:
         manager, db = await make_manager(tmp_path)
         try:
             await manager.remember("user", "7", "用户喜欢喝冰可乐", source="conversation")
-            await record_image_memories(manager, scope="user", ref="7", entries=[(photo(), rich())])
+            await remember_photo(manager)
             vision = await manager.list_memories(source="vision")
             assert [m.source for m in vision] == ["vision"]
             spoken = await manager.list_memories(source="conversation")

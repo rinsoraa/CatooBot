@@ -23,6 +23,9 @@ from app.config.settings import PROJECT_ROOT
 log = logging.getLogger("CatooBot.Web.SPA")
 
 SPA_DIR = PROJECT_ROOT / "webui" / "dist"
+#: Desktop-only frontend (罐头风格重做). Served same-origin under /app/ so the
+#: shell auto-login never needs CORS. The legacy webui stays under / unchanged.
+SPA_DIR_APP = PROJECT_ROOT / "webui_app" / "dist"
 INDEX_NAME = "index.html"
 V1 = "v1"
 
@@ -34,6 +37,10 @@ def spa_dir() -> Path:
     return SPA_DIR
 
 
+def app_dir() -> Path:
+    return SPA_DIR_APP
+
+
 def spa_ready() -> bool:
     return (spa_dir() / INDEX_NAME).is_file()
 
@@ -43,9 +50,14 @@ def index_file() -> Path | None:
     return path if path.is_file() else None
 
 
-def safe_asset(relative: str) -> Path | None:
-    """Resolve a request path inside ``dist``; nothing outside it is served."""
-    base = spa_dir().resolve()
+def app_index_file() -> Path | None:
+    path = app_dir() / INDEX_NAME
+    return path if path.is_file() else None
+
+
+def _safe_asset_in(base: Path, relative: str) -> Path | None:
+    """Resolve a request path inside ``base``; nothing outside it is served."""
+    base = base.resolve()
     try:
         candidate = (base / relative).resolve()
     except OSError:
@@ -53,6 +65,14 @@ def safe_asset(relative: str) -> Path | None:
     if candidate != base and base not in candidate.parents:
         return None
     return candidate if candidate.is_file() else None
+
+
+def safe_asset(relative: str) -> Path | None:
+    return _safe_asset_in(spa_dir(), relative)
+
+
+def safe_app_asset(relative: str) -> Path | None:
+    return _safe_asset_in(app_dir(), relative)
 
 
 def _no_cache(path: Path) -> web.StreamResponse:
@@ -98,6 +118,40 @@ async def spa_fallback(request: web.Request) -> web.StreamResponse:
     if path.startswith("/ws/"):
         raise web.HTTPNotFound()
     return await spa_index()
+
+
+async def app_index(request: web.Request | None = None) -> web.StreamResponse:
+    """`/app/` index.html（缺失时给构建提示，而不是 500）。
+
+    ``request`` is optional because two callers exist: aiohttp passes it when
+    ``/app`` is routed straight to this handler, while :func:`app_fallback` calls
+    it after already resolving ``request``. Taking ``request`` positionally with
+    a default keeps both working — a zero-argument signature made ``GET /app``
+    answer 500 with ``TypeError: app_index() takes 0 positional arguments``
+    (F-mount-1).
+    """
+    path = app_index_file()
+    if path is not None:
+        return _no_cache(path)
+    return web.Response(
+        status=503,
+        text=not_built_page(),
+        content_type="text/html",
+    )
+
+
+async def app_asset(request: web.Request) -> web.StreamResponse:
+    # the route is `/app/assets/{tail}` while the files live in `webui_app/dist/assets/`
+    tail = str(request.match_info.get("tail", ""))
+    resolved = safe_app_asset(f"assets/{tail}")
+    if resolved is None:
+        raise web.HTTPNotFound()
+    return _immutable(resolved)
+
+
+async def app_fallback(request: web.Request) -> web.StreamResponse:
+    """Desktop SPA 路由刷新兜底（/app/chat 等），只回新前端 index.html。"""
+    return await app_index()
 
 
 def not_built_page() -> str:
@@ -210,4 +264,10 @@ class SpaRoutes:
         app.router.add_get("/legacy/memory/timeline", self._memory_timeline_page)
         app.router.add_get("/assets/{tail:.*}", spa_asset)
         app.router.add_get("/favicon.ico", self._spa_favicon)
+        # Desktop-only frontend. Registered BEFORE the catch-all so /app/* is
+        # never swallowed by the legacy SPA fallback. Legacy routes above are
+        # untouched.
+        app.router.add_get("/app/assets/{tail:.*}", app_asset)
+        app.router.add_get("/app", app_index)
+        app.router.add_get("/app/{tail:.*}", app_fallback)
         app.router.add_get("/{tail:.*}", spa_fallback)

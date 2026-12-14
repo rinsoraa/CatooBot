@@ -43,6 +43,17 @@ _STATUS_ERRORS: dict[int, Any] = {
     429: RateLimitError,
 }
 
+# R-38: model-level unavailability signals that an upstream may report with a
+# 400/422 instead of a 429. "flash is cooling down" is a rate limit in disguise,
+# not a malformed request — it must fail over and cool down, never abort.
+_MODEL_UNAVAILABLE_MARKERS: tuple[str, ...] = (
+    "model_unavailable",
+    "unavailable on every account",
+    "cooldown",
+    "cooling down",
+    "model blocked",
+)
+
 
 class OpenAICompatibleProvider(AIProvider):
     def __init__(
@@ -55,10 +66,13 @@ class OpenAICompatibleProvider(AIProvider):
         transport: httpx.AsyncBaseTransport | None = None,
         logger: logging.Logger | None = None,
         semaphore: asyncio.Semaphore | None = None,
+        trust_env: bool = True,
+        log_response: bool = True,
     ) -> None:
         self.name = name
         #: shared by every model on this endpoint (see AIConcurrencyConfig)
         self._semaphore = semaphore
+        self._log_response = log_response
         self._log = logger or logging.getLogger("CatooBot.AI.Provider")
         self._client = httpx.AsyncClient(
             base_url=base_url.rstrip("/"),
@@ -68,6 +82,7 @@ class OpenAICompatibleProvider(AIProvider):
                 "Content-Type": "application/json",
             },
             transport=transport,
+            trust_env=trust_env,
         )
 
     async def chat(self, request: AIRequest) -> AIResponse:
@@ -133,14 +148,15 @@ class OpenAICompatibleProvider(AIProvider):
         tool_calls = self._parse_tool_calls(message.get("tool_calls"))
         finish_reason = choices[0].get("finish_reason")
         reasoning = str(message.get("reasoning_content") or "")
-        self._log.info(
-            "Response received provider=%s model=%s finish=%s tokens=%s/%s",
-            self.name,
-            data.get("model", model),
-            finish_reason,
-            usage.get("prompt_tokens", "-"),
-            usage.get("completion_tokens", "-"),
-        )
+        if self._log_response:
+            self._log.info(
+                "Response received provider=%s model=%s finish=%s tokens=%s/%s",
+                self.name,
+                data.get("model", model),
+                finish_reason,
+                usage.get("prompt_tokens", "-"),
+                usage.get("completion_tokens", "-"),
+            )
         if not content.strip() and not tool_calls:
             # Reasoning-only stop (observed: finish=stop, all completion
             # tokens in reasoning_content) — retry/failover instead of
@@ -207,6 +223,12 @@ class OpenAICompatibleProvider(AIProvider):
         if error_cls is RateLimitError:
             return RateLimitError(self.name, model=model, detail=detail)
         if error_cls is InvalidRequestError:
+            # R-38: a 400/422 whose body says "model unavailable / cooldown /
+            # cooling down" is a *rate limit* reported with the wrong status, not
+            # a broken request. Fail over + cool down instead of aborting.
+            lowered = detail.lower()
+            if any(marker in lowered for marker in _MODEL_UNAVAILABLE_MARKERS):
+                return RateLimitError(self.name, model=model, detail=detail)
             return InvalidRequestError(self.name, detail=detail)
         if 500 <= status <= 599:
             return ServerError(self.name, model=model, status=status, detail=detail)

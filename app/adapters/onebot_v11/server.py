@@ -49,6 +49,7 @@ class OneBotV11Server:
         self._server: Any = None  # websockets.Server
         self._connection: OneBotV11Connection | None = None
         self._self_id: int | None = None
+        self._verified_login: tuple[OneBotV11Connection, int] | None = None
         self._connected = asyncio.Event()
         self._stopping = False
         self._dispatch_tasks: set[asyncio.Task[None]] = set()
@@ -66,6 +67,19 @@ class OneBotV11Server:
     @property
     def connection(self) -> OneBotV11Connection | None:
         return self._connection
+
+    @property
+    def verified_login(self) -> tuple[OneBotV11Connection, int] | None:
+        """Identity from get_login_info, bound to this live connection only."""
+        verified = self._verified_login
+        if (
+            verified
+            and self.connected
+            and verified[0] is self._connection
+            and verified[1] == self._self_id
+        ):
+            return verified
+        return None
 
     def set_lifecycle_handler(self, handler: Any) -> None:
         """Optional callback for connect/disconnect (Phase 13.1 §22).
@@ -97,6 +111,7 @@ class OneBotV11Server:
         self._stopping = True
         if self._connection is not None:
             await self._connection.close(1001, "server shutting down")
+            self._verified_login = None
             self._connection = None
             self._connected.clear()
         if self._dispatch_tasks:
@@ -168,6 +183,7 @@ class OneBotV11Server:
             self._log.warning("New NapCat connection supersedes the previous one")
             await previous.close(1000, "replaced by a new connection")
 
+        self._verified_login = None
         self._connection = connection
         self._connected.set()
         self._log.info("NapCat connected from %s", connection.remote)
@@ -185,6 +201,7 @@ class OneBotV11Server:
         finally:
             await connection.close()
             if self._connection is connection:
+                self._verified_login = None
                 self._connection = None
                 self._connected.clear()
                 self._notify_lifecycle("disconnected")
@@ -228,6 +245,8 @@ class OneBotV11Server:
 
         assert isinstance(parsed, Event)
         if parsed.self_id:
+            if self._verified_login and self._verified_login[1] != parsed.self_id:
+                self._verified_login = None
             self._self_id = parsed.self_id
         if self._event_handler is not None:
             # Dispatch in its own task: handlers may await API calls whose
@@ -249,7 +268,12 @@ class OneBotV11Server:
         try:
             info = await connection.call_api("get_login_info", timeout=10.0)
             if isinstance(info, dict) and info.get("user_id"):
+                if connection is not self._connection or connection.closed:
+                    return
                 self._self_id = int(info["user_id"])
+                raw = info["user_id"]
+                if type(raw) in (str, int) and str(raw) == str(self._self_id) and self._self_id > 0:
+                    self._verified_login = (connection, self._self_id)
                 self._log.info(
                     "Bot logged in as %s (%s)",
                     info.get("nickname", "unknown"),

@@ -16,6 +16,8 @@ from typing import Any
 
 from app.config.settings import project_path
 from app.media.models import (
+    EMOTIONS,
+    USAGE_SCENE_IDS,
     AcquisitionDecision,
     ExpressionContext,
     ExpressionDecision,
@@ -23,6 +25,8 @@ from app.media.models import (
     NativeFace,
     StickerAsset,
     VisionResult,
+    clean_display_name,
+    file_stem,
 )
 from app.memory.retrieval import bigrams
 
@@ -184,6 +188,32 @@ class StickerLibrary:
         asset.updated_at = int(self._clock())
         await self._save(asset)
 
+    async def unique_display_name(self, name: str, *, exclude_id: str = "") -> str:
+        """撞名就往后排「名字 2」「名字 3」；空名字原样返回 ``""``（由调用方兜底）。
+
+        比对时排除自己那条：同一张表情重扫不该把自己变成「小猫说你好 2」。
+        总长仍受 :func:`clean_display_name` 的 20 字上限约束。
+        """
+        base = str(name or "").strip()
+        if not base:
+            return ""
+        rows = await self._db.fetchall(
+            "SELECT id, display_name FROM sticker_assets WHERE display_name LIKE ?",
+            (f"{base}%",),
+        )
+        taken = {
+            str(row.get("display_name") or "")
+            for row in rows
+            if str(row.get("id") or "") != str(exclude_id or "")
+        }
+        if base not in taken:
+            return base
+        for index in range(2, 1000):
+            candidate = f"{base} {index}"[:20].strip()
+            if candidate not in taken:
+                return candidate
+        return base
+
     async def set_status(self, sticker_id: str, status: str) -> bool:
         await self._db.execute(
             "UPDATE sticker_assets SET status = ?, updated_at = ? WHERE id = ?",
@@ -207,16 +237,28 @@ class StickerLibrary:
     async def _save(self, asset: StickerAsset) -> None:
         await self._db.execute(
             """INSERT INTO sticker_assets
-               (id, file_path, file_name, mime_type, file_size, sha256, phash, width, height,
+               (id, file_path, file_name, display_name, usage_scenes, name_source, named_at,
+                mime_type, file_size, sha256,
+                phash, width, height,
                 is_animated, origin, origin_user_id, origin_group_id, origin_message_id,
                 emoji_id, emoji_package_id, emoji_key, visual_summary, ocr_text,
                 emotion_tags, intent_tags, scene_tags, style_tags, general_tags,
                 intensity, humor, expressiveness, reusability, novelty, quality_score,
                 safety_status, analysis_version, analysis_model, analyzed_at, embedding_status,
                 usage_count, last_used_at, last_selected_at, created_at, updated_at, status)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(id) DO UPDATE SET
                  visual_summary=excluded.visual_summary, ocr_text=excluded.ocr_text,
+                 -- 重扫时模型没给名字（或视觉不可用）不能把已有名字洗成文件名：
+                 -- 空的就别覆盖，保留上一轮起的名字。
+                 display_name=COALESCE(NULLIF(excluded.display_name, ''), sticker_assets.display_name),
+                 name_source=CASE WHEN excluded.display_name = '' THEN sticker_assets.name_source
+                                  ELSE excluded.name_source END,
+                 named_at=CASE WHEN excluded.display_name = '' THEN sticker_assets.named_at
+                               ELSE excluded.named_at END,
+                 usage_scenes=CASE WHEN excluded.usage_scenes = '[]'
+                                   THEN sticker_assets.usage_scenes
+                                   ELSE excluded.usage_scenes END,
                  emotion_tags=excluded.emotion_tags, intent_tags=excluded.intent_tags,
                  scene_tags=excluded.scene_tags, style_tags=excluded.style_tags, general_tags=excluded.general_tags,
                  intensity=excluded.intensity, humor=excluded.humor, expressiveness=excluded.expressiveness,
@@ -233,6 +275,10 @@ class StickerLibrary:
             asset.id,
             asset.file_path,
             asset.file_name,
+            asset.display_name,
+            json.dumps(asset.usage_scenes, ensure_ascii=False),
+            asset.name_source,
+            int(asset.named_at or 0),
             asset.mime_type,
             asset.file_size,
             asset.sha256,
@@ -279,7 +325,10 @@ class StickerLibrary:
             id=row["id"],
             file_path=row.get("file_path") or "",
             file_name=row.get("file_name") or "",
-            mime_type=row.get("mime_type") or "",
+            display_name=row.get("display_name") or "",
+            usage_scenes=_json_list(_maybe_json(row.get("usage_scenes"))),
+            name_source=row.get("name_source") or "",
+            named_at=int(row.get("named_at") or 0),
             file_size=int(row.get("file_size") or 0),
             sha256=row.get("sha256") or "",
             phash=row.get("phash") or "",
@@ -320,6 +369,58 @@ class StickerLibrary:
         )
 
 
+def _basename(raw: Any) -> str:
+    """The bare file name of ``media.file``.
+
+    That field is an absolute path for a manual import, a URL for a downloaded
+    QQ image, and possibly a forward-slash relative path elsewhere. Splitting on
+    ``/`` alone kept the whole path on Windows (QA-S4-04: the library and the
+    card title showed the install directory), and ``os.path.basename`` would
+    keep it on POSIX for a Windows path. So normalise both separators here, and
+    drop a URL's query/fragment first.
+    """
+    text = str(raw or "").strip()
+    for cut in ("?", "#"):
+        text = text.split(cut, 1)[0]
+    return text.replace("\\", "/").rsplit("/", 1)[-1]
+
+
+def _display_name(media: MediaContent, vision: VisionResult | None) -> tuple[str, str]:
+    """界面上叫的名字 + 它是哪来的（``model`` / ``file``）。
+
+    兜底是必须的（Chief 定的口径）：视觉不可用、模型返回空、解析失败都得不到名字，
+    此时**不许留空、也不许报错**——用文件名，页面照常显示。
+    """
+    name = clean_display_name(vision.name if vision else "")
+    if name:
+        return name, "model"
+    return clean_display_name(file_stem(_basename(media.file))), "file"
+
+
+def _usage_scenes(vision: VisionResult | None) -> list[str]:
+    """模型给的中文标签 → 闭集 **id**，保序去重、最多 3 个（第一个是主用途）。
+
+    库里存 id（``comfort``），中文只在回包时用 ``usage_labels`` 给——
+    这样以后改显示措辞不必回填整库，界面也不用自己维护一张标签表。
+    """
+    if vision is None:
+        return []
+    picked: list[str] = []
+    for scene in vision.usage_scenes:
+        scene_id = USAGE_SCENE_IDS.get(str(scene))
+        if scene_id and scene_id not in picked:
+            picked.append(scene_id)
+    return picked[:3]
+
+
+def _emotion(vision: VisionResult | None, inferred: str) -> str:
+    """情绪：推断出来的优先，推断不出才用模型给的（只在闭集内）。"""
+    if inferred:
+        return inferred
+    guess = str(getattr(vision, "emotion", "") or "")
+    return guess if guess in EMOTIONS else ""
+
+
 def _maybe_json(raw: Any) -> Any:
     if raw is None:
         return []
@@ -341,21 +442,33 @@ class StickerAnalyzer:
         summary = vision.summary if vision else ""
         if not summary and media.emoji_summary:
             summary = media.emoji_summary
-        emotion = _infer_emotion(summary + " " + " ".join(vision.visual_tags if vision else []))
+        emotion = _emotion(
+            vision,
+            _infer_emotion(summary + " " + " ".join(vision.visual_tags if vision else [])),
+        )
         intent = _EMOTION_INTENT.get(emotion, "")
         tags = list(vision.visual_tags) if vision else []
         general = [tag for tag in tags if tag not in (emotion, intent)]
         expressiveness = vision.confidence if vision else (0.5 if summary else 0.0)
+        display_name, name_source = _display_name(media, vision)
         return StickerAsset(
             file_path=media.file,
-            file_name=media.file.split("/")[-1] if media.file else "",
+            file_name=_basename(media.file),
+            display_name=display_name,
+            name_source=name_source,
+            named_at=int(time.time()) if display_name else 0,
+            usage_scenes=_usage_scenes(vision),
             mime_type=media.mime_type,
             file_size=media.file_size,
             sha256=media.sha256,
             width=media.width,
             height=media.height,
             is_animated=media.is_animated,
-            origin="user_message" if media.source_type.startswith("qq_") else "manual_import",
+            origin=(
+                "user_message"
+                if media.source_type.startswith("qq_") or media.source_type == "vision_meme"
+                else "manual_import"
+            ),
             origin_user_id=media.source_user_id,
             origin_group_id=media.source_group_id,
             origin_message_id=media.source_message_id,
@@ -553,6 +666,17 @@ class StickerSelector:
         self._clock = clock
         self._recent: list[str] = []
 
+    @staticmethod
+    def audience_allows(asset: Any, scope_key: str) -> tuple[bool, str]:
+        """May this asset be delivered to the *current* audience?
+
+        V35-05（2026-11-10，Owner 拍板）：表情包**全局可用**——取消「来自某群只能发
+        那个群」的受众限制（原 D30-C②）。``origin_group_id`` / ``origin_user_id`` /
+        ``origin_message_id`` 保留仅作审计标签，不再拦截投递。全局化意味着用户内容
+        跨受众可见（A 群某人发的梗图会被投到别的群/私聊），这是已记录的产品决定。
+        """
+        return True, "global"
+
     async def select(
         self, decision: ExpressionDecision, *, scope_key: str = "", limit: int = 20
     ) -> StickerAsset | NativeFace | None:
@@ -564,11 +688,26 @@ class StickerSelector:
         candidates = await self._library.search(
             emotion=decision.emotion, intent=decision.sticker_intent, limit=limit
         )
+        allowed: list[StickerAsset] = []
+        refused: dict[str, int] = {}
         for asset in candidates:
+            ok, reason = self.audience_allows(asset, scope_key)
+            if not ok:
+                refused[reason] = refused.get(reason, 0) + 1
+                continue
+            allowed.append(asset)
+        if refused:
+            # 拒绝要具名留痕：跨受众不投放是产品决定，不是“没找到”。
+            self._log.info(
+                "[Media.Sticker] not delivered %s (scope=%s)",
+                ", ".join(f"{reason}={count}" for reason, count in sorted(refused.items())),
+                scope_key or "-",
+            )
+        for asset in allowed:
             if asset.id in self._recent:
                 continue
             return asset
-        return candidates[0] if candidates else None
+        return allowed[0] if allowed else None
 
     def note_selected(self, sticker_id: str) -> None:
         self._recent.append(sticker_id)

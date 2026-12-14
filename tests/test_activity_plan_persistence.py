@@ -237,7 +237,7 @@ class TestSqlitePlanStore:
             database = Database(DatabaseConfig(url=f"sqlite:///{path}"))
             await database.connect()
             version = await database.fetchone("SELECT MAX(version) AS v FROM schema_migrations")
-            assert (version or {}).get("v") == 36
+            assert (version or {}).get("v") == 39
             await database.close()
 
     async def test_plan_write_is_transactional(self, tmp_path: Path) -> None:

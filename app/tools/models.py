@@ -38,6 +38,10 @@ class ToolMetadata(BaseModel):
     description: str = ""
     version: str = "0.1.0"
     category: str = "utility"
+    #: Which plugin this tool is *attributed* to, for the WebUI (V35-08 片 1).
+    #: Display only — resource cleanup uses the registry's internal owner, never
+    #: this field (see app/tools/registry.py). Non-plugin tools are "system".
+    plugin: str = "system"
     tags: list[str] = Field(default_factory=list)
     keywords: list[str] = Field(default_factory=list)
     when_to_use: str = ""

@@ -28,7 +28,7 @@ from app.social.continuation import ContinuationDetector
 from app.social.engagement import SocialEngagement
 from app.social.models import ParticipationDecision, RelevanceScores, SocialObservation
 from app.social.monitor import GroupConversationMonitor
-from app.social.observer import GroupObserver
+from app.social.observer import GroupObserver, audience_scope_for
 from app.social.policy import ParticipationPolicy
 from app.social.relevance import RelevanceEvaluator
 from app.social.thread import ThreadManager
@@ -472,7 +472,16 @@ class SocialCognitionEngine:
             return []
         query = " ".join(m.content for m in batch)[:200]
         try:
-            rows = await memory.retrieve_for_session(f"group:{group_id}", query)
+            rows = await memory.retrieve_for_session(
+                f"group:{group_id}",
+                query,
+                # R-17：群聊里也能想起"她一个人做过的事"；共同经历/带他人的经历
+                # 由 manager 的归属过滤挡在群外。
+                character_id=str(
+                    getattr(getattr(self.bot, "sandbox", None), "character_id", "") or ""
+                ),
+                character_runtime=getattr(self.bot, "sandbox", None),
+            )
         except Exception:  # noqa: BLE001
             return []
         return [m.content for m in rows[:5]]
@@ -494,7 +503,17 @@ class SocialCognitionEngine:
     async def _record_observation(
         self, group_id: str, batch: list[Any], decision: ParticipationDecision, topic: str
     ) -> None:
+        # 不变式（Chief 2026-11-03）：一次观察要么“两面同指纹”，要么“两面同标无指纹 + 具名原因”。
+        # 所以“没写进 DB”这件事本身也必须带着同一个指纹进日志 —— 否则日志里出现一行、
+        # DB 里没有对应行，读的人只会当成漏行，而这正是两面交叉要防的。
+        audience_scope = decision.audience_scope or audience_scope_for(group_id)
         if self._db is None:
+            self._log.warning(
+                "[Social] observation not persisted: database unavailable "
+                "scope_hash=%s audience_scope=%s",
+                decision.scope_hash or "-",
+                audience_scope,
+            )
             return
         first = batch[0].message_id if batch else ""
         last = batch[-1].message_id if batch else ""
@@ -507,9 +526,18 @@ class SocialCognitionEngine:
             reason_code=decision.reason_code,
             confidence=round(decision.confidence, 3),
             created_at=int(self._clock()),
+            # V35-04 M3（Life §12 / Chief 裁定 2026-11-03）：让日志面与 DB 面能按同一个
+            # 哈希交叉。四个键是**纯追加**的 JSON 字段 —— 不改表结构、不做迁移。
+            # scope_hash 由 GroupObserver 在写日志行的同一处算出（observer._model_decision），
+            # 这里只搬运，绝不重算。空值只在“压根没有 prompt”时出现，且必带具名原因；
+            # 空哈希而无原因的行按 Life 的判法记 NOT_JUDGEABLE（不算缺口、也不算通过）。
             detail={
                 "scores": decision.scores.as_dict(),
                 "response_goal": decision.response_goal,
+                "scope_hash": decision.scope_hash,
+                "scope_hash_absent_reason": decision.scope_hash_absent_reason,
+                "audience_scope": audience_scope,
+                "topic_label": str(topic or "")[:40],
             },
         )
         import json
@@ -533,7 +561,12 @@ class SocialCognitionEngine:
                 ),
             )
         except Exception:  # noqa: BLE001 - observation is best-effort
-            self._log.exception("[Social] failed to record observation")
+            # 写入失败同样必须留指纹：这一行日志是“DB 面没有对应行”的唯一可配对解释。
+            self._log.exception(
+                "[Social] failed to record observation scope_hash=%s audience_scope=%s",
+                decision.scope_hash or "-",
+                audience_scope,
+            )
 
     # ---------------------------------------------------------------- views
 

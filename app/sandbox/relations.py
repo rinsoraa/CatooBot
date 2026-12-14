@@ -33,6 +33,7 @@ from pydantic import BaseModel, Field
 from app.config.settings import explicit_core_friends
 from app.sandbox.events import SandboxEventType as ET
 from app.sandbox.mutations import StateMutation
+from app.sandbox.prompt_trace import log_mask_for_bindings
 
 logger = logging.getLogger("CatooBot.Sandbox")
 
@@ -210,6 +211,11 @@ class PersonIdentityResolver:
                 identity.external_ids.setdefault("qq", qq)
                 identity.display_name = identity.display_name or display_name
                 return identity
+            self._warn(
+                f"missing:{name}",
+                f"core-friend mapping names {name!r}, but the bible declares no such"
+                f" person — QQ {qq} stays a plain person_qq identity",
+            )
         if self._legacy_ambiguous(qq):
             self._warn(
                 f"ambiguous:{qq}",
@@ -233,10 +239,27 @@ class PersonIdentityResolver:
         sandbox, the relationship table and the proactive-chat gate can never
         disagree about who is a core friend.
         """
-        cfg = getattr(self._rt, "config", None)
+        cfg = self._live_config()
         if cfg is None:
             return {}
         return explicit_core_friends(cfg, core_names=self._core_names())
+
+    def _live_config(self) -> Any:
+        """The sandbox config that is live *now*, not the boot snapshot.
+
+        ``SandboxRuntime.config`` is the ``SandboxConfig`` handed in at start.
+        Saving 「主人」 writes ``sandbox.core_friend_identities`` and replaces
+        ``bot.config`` (``ConfigAdminService.apply``), but the sandbox keeps the
+        object it was built with — so reading ``rt.config`` here would keep
+        answering with the pre-save mapping until the process restarts, and a
+        just-bound owner stayed a ``person_qq_*`` stranger on the chat page
+        while the settings page already showed the new binding.
+        """
+        bot = getattr(self._rt, "bot", None)
+        live = getattr(getattr(bot, "config", None), "sandbox", None)
+        if live is not None:
+            return live
+        return getattr(self._rt, "config", None)
 
     def _core_name_for(self, qq: str) -> str:
         name = self.core_map().get(qq, "")
@@ -251,7 +274,13 @@ class PersonIdentityResolver:
 
     def _legacy_ambiguous(self, qq: str) -> bool:
         """True when the old list form claims this QQ but cannot express the map."""
-        raw = getattr(self._rt.config, "core_friend_ids", []) or []
+        cfg = self._live_config()
+        explicit = getattr(cfg, "core_friend_identities", None) or {}
+        if isinstance(explicit, dict) and any(explicit.values()):
+            # 显式映射已经给了「谁是主人」的答案，旧列表不在生效范围内：
+            # 再为它告警只会把一串号原样打进日志，并且把「被替换掉的旧号」说成歧义。
+            return False
+        raw = getattr(cfg, "core_friend_ids", []) or []
         if not isinstance(raw, (list, tuple)):
             return False
         ids = [str(item) for item in raw]
@@ -280,7 +309,16 @@ class PersonIdentityResolver:
             return
         self._warned.add(key)
         log = getattr(self._rt, "_log", logger)
-        log.warning("[Sandbox] %s", message)
+        # 这些告警是**另一个日志出口**，它们会拼接 QQ 号：与路由控制台走同一份遮罩，
+        # 名单为空时同样 fail-closed（审计 2026-11-25 高危②）。
+        log.warning("[Sandbox] %s", self._log_mask()(message))
+
+    def _log_mask(self) -> Any:
+        try:
+            ids = tuple(self.core_map())
+        except Exception:  # noqa: BLE001 - a broken config must never print raw ids
+            ids = ()
+        return log_mask_for_bindings(ids)
 
 
 def _initial_value(configured: Any, field: str, default: float) -> float:
@@ -431,6 +469,10 @@ class RelationshipUpdateEngine:
                 "interaction_type": fact.interaction_type,
                 "interaction_id": fact.interaction_id,
                 "significance": significance,
+                # 事实的真实来源（``qq`` / ``desktop`` / …）：经历记录据此写下
+                # ``external_source``（这条关系变化是哪条入口学到的）。缺了它，
+                # 两条入口的经历都只能记成空串，provenance 分不清来源。
+                "source": fact.source,
                 "fields": [field for field, _b, _a in changes],
                 "trust": round(state.trust, 3),
                 "familiarity": round(state.familiarity, 3),
@@ -438,6 +480,12 @@ class RelationshipUpdateEngine:
                 "social_comfort": round(state.social_comfort, 3),
                 "relation_type": state.relation_type,
                 "persisted": bool(persisted),
+                # R-33：真正跨过里程碑（0.5/0.7/0.85）才算 major 关系变更；
+                # 事实直接声明 major 但没跨里程碑的是另一回事，不得据此铸受众。
+                "crossed": bool(crossed),
+                # R-33 文字面：事实携带的 QQ 昵称（若有），供经历摘要用正常称呼，
+                # 而不是 person_qq_… 这种内部 id。
+                "display_name": str(fact.metadata.get("display_name", "") or ""),
             },
             causation_id=causation_id,
             correlation_id=correlation_id,
@@ -560,6 +608,42 @@ class RelationshipStore:
             return False
         return True
 
+    async def forget(self, person_id: str, *, reason: str = "user_revoked") -> dict[str, Any]:
+        """遗忘一个人的关系状态（P3/I-04），返回状态迁移记录。
+
+        硬删那一行并把缓存清掉：只清缓存会“重启后又回来”，那不算遗忘。
+        迁移记录只含 ``before_digest``（旧状态的 sha256）与是否存在，不回吐内容。
+        """
+        record: dict[str, Any] = {
+            "person_id": person_id,
+            "reason": reason,
+            "existed": False,
+            "before_digest": "",
+            "deleted": False,
+        }
+        row = None
+        if self.available:
+            row = await self._db.fetchone(
+                "SELECT data FROM sandbox_relationships WHERE character_id = ? AND person_id = ?",
+                (self._rt.character_id, person_id),
+            )
+        if row is not None:
+            record["existed"] = True
+            record["before_digest"] = hashlib.sha256(str(row["data"]).encode("utf-8")).hexdigest()
+        elif person_id in self._cache:
+            record["existed"] = True
+            record["before_digest"] = hashlib.sha256(
+                json.dumps(self._cache[person_id].model_dump(), sort_keys=True).encode("utf-8")
+            ).hexdigest()
+        self._cache.pop(person_id, None)
+        if row is not None:
+            await self._db.execute(
+                "DELETE FROM sandbox_relationships WHERE character_id = ? AND person_id = ?",
+                (self._rt.character_id, person_id),
+            )
+            record["deleted"] = True
+        return record
+
     async def important(self, *, limit: int = 3) -> list[RelationshipState]:
         """Most relevant states for continuity/context (never the whole DB, §24/§26)."""
         states = list(self._cache.values())
@@ -586,6 +670,7 @@ class RelationshipStore:
         display_name: str = "",
         external_ids: dict[str, str] | None = None,
         source: str = "runtime",
+        allow_rebind: bool = False,
     ) -> None:
         """Keep the platform→person mapping (§7/§31). Best-effort.
 
@@ -596,6 +681,28 @@ class RelationshipStore:
         """
         if not self.available:
             return
+        # 冲突不覆盖（审计 G9145）：入站消息、本机消息、衍生事实都**不是**授权，
+        # 已有的非空映射与来者不一致时不改写——否则"改坏的行"会被下一轮顺手修成
+        # 合法身份，等于把冲突转成授权。只有明确的设置换绑传 ``allow_rebind=True``。
+        #
+        # 普通入站也**不许丢字段**（审计 G9562）：来者只带 ``{"qq": ...}`` 时，
+        # 若整块替换，档案行的 ``character_bible`` 会被抹掉——档案人物当场变成
+        # "映射不完整"，受保护记忆再也读不到，等于普通消息夺取了档案身份。
+        # 所以非换绑路径做**合并**：已有键保留，来者只补不删。
+        if not allow_rebind:
+            try:
+                existing = await self.person_row(person_id)
+            except Exception:  # noqa: BLE001 - 读不到就不覆盖（fail-closed）
+                return
+            if existing is not None:
+                current = dict(existing.get("external_ids") or {})
+                incoming = {k: v for k, v in (external_ids or {}).items() if v}
+                for key in ("qq", "character_bible"):
+                    if current.get(key) and incoming.get(key) and current[key] != incoming[key]:
+                        return
+                merged_ids = dict(current)
+                merged_ids.update(incoming)
+                external_ids = merged_ids
         payload = json.dumps(
             {str(key): str(value) for key, value in (external_ids or {}).items() if value}
         )
@@ -612,6 +719,16 @@ class RelationshipStore:
                            WHEN excluded.external_ids <> '{}' THEN excluded.external_ids
                            ELSE sandbox_persons.external_ids END,
                        source = CASE
+                           -- R-32: the platform binding is the trust root; an internal
+                           -- or derived fact may never overwrite it (a kept promise
+                           -- used to relabel a QQ-bound person as "commitment" and the
+                           -- audience gate then refused their shared memories).
+                           -- QQ outranks a character-action binding, so a later world
+                           -- fact cannot replace a real handle either.
+                           WHEN excluded.source = 'qq'
+                               AND sandbox_persons.source <> 'qq' THEN excluded.source
+                           WHEN sandbox_persons.source IN ('qq', 'character_action')
+                               THEN sandbox_persons.source
                            WHEN excluded.source <> '' THEN excluded.source
                            ELSE sandbox_persons.source END,
                        updated_at = excluded.updated_at""",
@@ -649,6 +766,79 @@ class RelationshipStore:
             "source": str(row["source"]),
             "updated_at": float(row["updated_at"]),
         }
+
+    async def rebind_person_atomic(
+        self,
+        person_id: str,
+        *,
+        expected_external_ids: dict[str, str] | None,
+        expected_display_name: str | None,
+        new_external_ids: dict[str, str],
+        new_display_name: str,
+    ) -> str:
+        """换绑的唯一**原子**写入（审计 G9233）。
+
+        预检/快照读到的旧值与真正写入之间原来是一条普通 upsert：中间被别人改过
+        的行会被直接覆盖。这里把「核旧映射 + 核显示名 + 核新号唯一 + 条件更新」
+        放进同一个 ``BEGIN IMMEDIATE`` 事务，读和写之间没有缝：
+
+        返回 ``"ok"`` / ``"missing"``（目标行没了）/ ``"stale"``（旧映射或显示名
+        已被改动）/ ``"taken"``（新号已被别的人物占用）/ ``"failed"``（条件更新
+        未命中，什么都没写）。查库异常向上抛，由调用方按失败补偿。
+        """
+        if not self.available:
+            return "failed"
+        payload = json.dumps(
+            {str(key): str(value) for key, value in (new_external_ids or {}).items() if value}
+        )
+        new_qq = str((new_external_ids or {}).get("qq") or "")
+        expected_qq = str((expected_external_ids or {}).get("qq") or "")
+        expected_bible = str((expected_external_ids or {}).get("character_bible") or "")
+        now = float(self._rt._clock())
+
+        def _work(conn: Any) -> str:
+            row = conn.execute(
+                "SELECT person_id, display_name, external_ids FROM sandbox_persons"
+                " WHERE person_id = ?",
+                (person_id,),
+            ).fetchone()
+            if row is None:
+                return "missing"
+            current = decode_external_ids(row["external_ids"])
+            row_display = str(row["display_name"] or "")
+            if expected_external_ids is not None:
+                if current.get("qq") != expected_qq:
+                    return "stale"
+                if expected_bible and current.get("character_bible") != expected_bible:
+                    return "stale"
+            if expected_display_name is not None and row_display != str(expected_display_name):
+                return "stale"
+            if new_qq:
+                for other in conn.execute(
+                    "SELECT person_id, external_ids FROM sandbox_persons WHERE person_id <> ?",
+                    (person_id,),
+                ).fetchall():
+                    if decode_external_ids(other["external_ids"]).get("qq") == new_qq:
+                        return "taken"
+            cursor = conn.execute(
+                "UPDATE sandbox_persons SET external_ids = ?, display_name = ?,"
+                " source = 'qq', updated_at = ?"
+                " WHERE person_id = ? AND external_ids = ? AND display_name = ?",
+                (
+                    payload,
+                    new_display_name,
+                    now,
+                    person_id,
+                    row["external_ids"],
+                    row["display_name"],
+                ),
+            )
+            return "ok" if int(cursor.rowcount or 0) == 1 else "failed"
+
+        result = await self._db.run_in_transaction(_work, immediate=True)
+        if result == "ok":
+            self._cache.pop(person_id, None)
+        return str(result)
 
     def describe(self, state: RelationshipState) -> str:
         """Neutral one-liner for prompts/decision context (§23)."""

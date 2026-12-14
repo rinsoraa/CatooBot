@@ -58,10 +58,30 @@ class TestRemember:
 
     async def test_conflict_supersedes_old_memory(self, tmp_path) -> None:
         """v0.5: a contradicting statement creates a new row and marks the old
-        one superseded — history is preserved instead of overwritten (spec v0.5 §11)."""
+        one superseded — history is preserved instead of overwritten (spec v0.5 §11).
+
+        C.4 契约更新：冲突判定改走四键（§15 r2）。这里用互斥族的一对事实
+        （``residence``）来证明同一件事：新行不是原地改写、旧行留史、只有新行 active。
+        **不能**继续用"喜欢猫 → 现在更喜欢狗"——按 r2 那是 object 不同，必须**并存**，
+        拿它当 supersede 用例等于把规格禁止的合并写进测试。
+        """
         manager, database = await make_manager(tmp_path)
-        old = await manager.remember("user", "1", "用户喜欢猫", category="preference")
-        updated = await manager.remember("user", "1", "用户现在更喜欢狗", category="preference")
+        old = await manager.remember(
+            "user",
+            "1",
+            "用户住在北方",
+            category="fact",
+            subject_key="user:1",
+            predicate="residence",
+        )
+        updated = await manager.remember(
+            "user",
+            "1",
+            "用户现在住在南方",
+            category="fact",
+            subject_key="user:1",
+            predicate="residence",
+        )
 
         assert updated.id != old.id  # a new row, not an in-place edit
         assert updated.supersedes_id == old.id
@@ -70,7 +90,7 @@ class TestRemember:
 
         # only the active memory participates in listing / retrieval
         listed = await manager.list_memories(scope_key="user:1", status="active")
-        assert [m.content for m in listed] == ["用户现在更喜欢狗"]
+        assert [m.content for m in listed] == ["用户现在住在南方"]
         await database.close()
 
     async def test_compatible_statements_coexist(self, tmp_path) -> None:

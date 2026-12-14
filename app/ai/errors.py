@@ -17,6 +17,10 @@ class AIError(Exception):
     """Base class for all AI subsystem errors."""
 
 
+class SafetyRefusalError(AIError):
+    """The provider refused this request under its safety policy."""
+
+
 class AuthenticationError(AIError):
     """API key missing / invalid / forbidden (HTTP 401 / 403).
 

@@ -12,7 +12,7 @@ import inspect
 import random
 from typing import Any
 
-from app.sandbox.actions import ActionSystem
+from app.sandbox.actions import ActionSystem, infeasible_reason
 from app.sandbox.bible import CharacterBible
 from app.sandbox.entities import PetSystem
 from app.sandbox.models import (
@@ -90,7 +90,13 @@ class SandboxDecisionEngine:
         hour = _hour_of(self._clock())
         sleep_pressure = self.needs.pressure("sleepiness")
         deep_start, deep_end = DEEP_NIGHT_HOURS
+        # V35-03 D16: a template bound to a clock mode ("安静地待着" ⇄ 深夜模式) is a
+        # candidate only while that mode is actually active — otherwise the action
+        # exists in the world but no state can ever make it sensible.
+        clock_modes = self.modes.time_modes_at(hour)
         for action_id, definition in self.actions.definitions.items():
+            if definition.requires_mode and not (set(definition.requires_mode) & set(clock_modes)):
+                continue
             if definition.id == SLEEP_ACTION and not (sleep_pressure >= 0.6 or 1 <= hour < 7):
                 continue  # sleep appears at night or under real sleep pressure
             if definition.id == NAP_ACTION and self.needs.level("sleepiness") >= 0.9:
@@ -131,6 +137,11 @@ class SandboxDecisionEngine:
             for item in items:
                 if inventory is not None and inventory.count(item) > 0:
                     return False
+        # V35-03 D22: a container action may declare a floor — 扔垃圾 on an already
+        # empty bag is a pointless trip out, not a relief. One rule, two consumers:
+        # this filter and the start chokepoint (goals call _start_action directly).
+        if infeasible_reason(definition, self.objects):
+            return False
         allowed, _reason = self.restock_gate(definition)
         return allowed
 
@@ -211,6 +222,13 @@ class SandboxDecisionEngine:
         if deep_start <= hour < deep_end:
             # quiet/reflective actions fit the deep-night window
             score += 0.35 if "idle" in definition.tags else 0.0
+        # V35-03 D16: what the clock is *for*. An action bound to an active clock
+        # mode pulls hard early in its window (02:00 翻旧照片) and fades as the
+        # window advances (04:00 she should be asleep), so the hour decides the
+        # behaviour without any hardcoded action id here.
+        for mode_id, hours_in in self.modes.time_modes_at(hour).items():
+            if mode_id in definition.requires_mode:
+                score += max(0.35, 0.95 - 0.10 * hours_in)
         # A night-owl clock: real sleep pressure or the small hours.
         if definition.id == SLEEP_ACTION and (
             1 <= hour < 7 or self.needs.pressure("sleepiness") >= 0.6
@@ -236,6 +254,9 @@ class SandboxDecisionEngine:
             reasons.append("recent")
         if deep_start <= hour < deep_end and "idle" in definition.tags:
             reasons.append("deep_night")
+        for mode_id, _hours_in in self.modes.time_modes_at(hour).items():
+            if mode_id in definition.requires_mode:
+                reasons.append(f"mode:{mode_id}")
         return reasons
 
     # ------------------------------------------------------------ decisions

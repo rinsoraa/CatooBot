@@ -73,6 +73,8 @@ class ToolsApiRoutes(WebContext):
         name = str(row.get("name", ""))
         stats = metrics_by_tool.get(name) or {}
         requires = [str(item) for item in (row.get("requires_credentials") or [])]
+        plugin_id = str(row.get("plugin") or "system")
+        frozen_reason = _frozen_reason(self._bot, plugin_id)
         return {
             "name": name,
             "display_name": row.get("display_name") or name,
@@ -87,6 +89,10 @@ class ToolsApiRoutes(WebContext):
             "calls": int(stats.get("calls") or 0),
             "failures": int(stats.get("failure") or 0),
             "last_used_at": last_used.get(name),
+            # V35-08 片 1：来源与冻结态由后端给，前端不按名字猜
+            "plugin": plugin_id,
+            "frozen": frozen_reason is not None,
+            "frozen_reason": frozen_reason,
         }
 
     async def _detail(self, name: str) -> dict[str, Any]:
@@ -327,6 +333,17 @@ class ToolsApiRoutes(WebContext):
         app.router.add_get(f"{API_PREFIX}/tools/{{name}}", wrap(self._v1_tool_detail))
         app.router.add_patch(f"{API_PREFIX}/tools/{{name}}", wrap(self._v1_tool_patch))
         app.router.add_post(f"{API_PREFIX}/tools/{{name}}/test", wrap(self._v1_tool_test))
+
+
+def _frozen_reason(bot: Any, plugin_id: str) -> str | None:
+    """Why a plugin is frozen for business reasons (V35-08 片 1).
+
+    Same single source as ``/plugins.frozen`` (``app.plugins.lifecycle``), so the
+    parent card and the tool rows can never disagree about the freeze.
+    """
+    from app.plugins.lifecycle import frozen_reason
+
+    return frozen_reason(bot, plugin_id)
 
 
 def _optional_float(body: dict[str, Any], key: str) -> float | None:

@@ -80,6 +80,33 @@ SHARED_MAJOR_BONUS = 0.15  # the fact itself was verified as major
 PROJECT_MILESTONES = (0.5, 0.75, 1.0)
 
 
+#: 交互类型 → 内文里的中文字面。**内部枚举值不进内文**：关系变更的摘要会经
+#: ``Memory.display_text`` 直接进入提示词，``message_received`` 这种键名不该
+#: 出现在模型读到的文字里。表里没有的类型一律**不写括号**（宁可少说，不猜意思）。
+_INTERACTION_LABELS: dict[str, str] = {
+    "message_received": "聊了几句",
+    "direct_chat": "聊了几句",
+    "group_interaction": "在群里说了话",
+    "game_invitation": "被约了一起玩",
+    "invitation_accepted": "约好一起玩",
+    "invitation_declined": "婉拒了邀请",
+    "shared_activity": "一起活动了",
+    "game_played": "一起玩了游戏",
+    "help_received": "受了对方帮忙",
+    "help_given": "帮了对方",
+    "interaction_ignored": "这次没被理会",
+    "no_response": "这次没有回应",
+    "commitment_fulfilled": "守住了约定",
+    "commitment_broken": "没能守住约定",
+    "commitment_rescheduled": "把约定改了期",
+}
+
+
+def interaction_label(interaction_type: Any) -> str:
+    """One interaction type → the words a person would say (or ``""``)."""
+    return _INTERACTION_LABELS.get(str(interaction_type or ""), "")
+
+
 class ExperienceKind(str, Enum):  # noqa: UP042 - pydantic-friendly str enum
     action_completed = "action_completed"
     action_interrupted = "action_interrupted"
@@ -211,6 +238,11 @@ class ExperienceBuilder:
             self.ignored += 1
             return
         kind, summary, importance, metadata = built
+        from app.memory.audience import experience_audience
+
+        proof = experience_audience(self._rt, event, kind, metadata)
+        if proof:
+            metadata["audience_v1"] = proof
         key = event.correlation_id or event.event_id
         existing = self._by_correlation.get(key)
         if existing is None:
@@ -246,7 +278,11 @@ class ExperienceBuilder:
             summary=summary,
             importance=importance,
             location=self._rt.character.location,
-            actors=[actor for actor in (event.source_entity_id, event.target_entity_id) if actor],
+            actors=(
+                list(proof["participants"])
+                if proof
+                else [actor for actor in (event.source_entity_id, event.target_entity_id) if actor]
+            ),
             source_event_ids=[event.event_id],
             causation_id=event.causation_id,
             correlation_id=event.correlation_id,
@@ -301,6 +337,30 @@ class ExperienceBuilder:
             keys.append(f"interaction:{interaction_id}")  # replay of the same fact
         return keys
 
+    #: identity keys that name one lived act (never a person, never a text)
+    _EPISODE_IDENTITY_KEYS = ("commitment_id", "interaction_id", "action_instance_id")
+
+    def _derived_from_episode(self, record: ExperienceRecord, metadata: dict) -> bool:
+        """Is this incoming fact provably part of *this* act (R-31)?
+
+        Two source-based proofs only — never "the text looks related":
+
+        * its ``derives_from_event_id`` is one of the record's own source events
+          (the relationship change computed from the shared fact), or
+        * it carries the same act identity (commitment / interaction / action
+          instance) as the record, i.e. it is a piece of the same episode by
+          construction (the fulfilled promise, the completion of that instance).
+        """
+        derived_from = str(metadata.get("derives_from_event_id", "") or "").strip()
+        if derived_from and derived_from in record.source_event_ids:
+            return True
+        existing = record.metadata or {}
+        for key in self._EPISODE_IDENTITY_KEYS:
+            value = str(metadata.get(key, "") or "")
+            if value and value == str(existing.get(key, "") or ""):
+                return True
+        return False
+
     def _absorb(
         self,
         record: ExperienceRecord,
@@ -314,10 +374,29 @@ class ExperienceBuilder:
         if event.event_id not in record.source_event_ids:
             record.source_event_ids.append(event.event_id)
         record.importance = max(record.importance, importance)
-        if self._KIND_RANK.get(kind, 0) > self._KIND_RANK.get(record.kind, 0):
+        upgrades = self._KIND_RANK.get(kind, 0) > self._KIND_RANK.get(record.kind, 0)
+        same_meaning = kind is record.kind and summary == record.summary
+        if upgrades:
             record.kind = kind
             record.summary = summary
+        # R-31: the certificate that is being merged *into* — snapshot it before
+        # `update`, or a derived fact that brings its own `audience_v1` would make
+        # the "existing proof" read below report the incoming one instead.
+        existing_proof = record.metadata.get("audience_v1")
         record.metadata.update(metadata)
+        proof = metadata.get("audience_v1")
+        if proof and (upgrades or same_meaning):
+            record.actors = list(proof["participants"])
+        elif existing_proof is not None and self._derived_from_episode(record, metadata):
+            # R-31: a fact that provably belongs to this episode (its source event is
+            # already in the record, or it carries the same act identity) may not
+            # touch the certificate at all. The *pre-merge* proof is restored verbatim:
+            # an incoming forged proof cannot replace it, and `participants` never
+            # change — so who may read this memory is exactly who could before.
+            record.metadata["audience_v1"] = existing_proof
+        else:
+            # A later, unproved fact cannot inherit an earlier solo certificate.
+            record.metadata.pop("audience_v1", None)
         if not record.action_id:
             record.action_id = str(event.payload.get("action_id", "") or "")
         instance_id = str(metadata.get("action_instance_id", "") or "")
@@ -595,16 +674,37 @@ class ExperienceBuilder:
                 },
             )
         if event.event_type is ET.RELATIONSHIP_CHANGED:
-            person = str(payload.get("name") or payload.get("person_id", ""))
+            person_id = str(payload.get("person_id", "") or "")
+            # R-33 文字面：内部 id 不出现在内文。优先级：bible 称呼 → QQ 昵称 → "对方"。
+            bible_label = self.commitment_describe(person_id)
+            display = str(payload.get("display_name", "") or "")
+            if bible_label and bible_label != person_id:
+                person = bible_label
+            elif display:
+                person = display
+            else:
+                person = "对方"
+            # 摘要会经 ``Memory.display_text`` **直接进提示词**，所以这里不能
+            # 出现 ``message_received`` 这种内部英文键名（§15 中性文案：这段内文
+            # 不许带角色专属设定，也不许把内部枚举漏进模型读到的文字）。
+            label = interaction_label(payload.get("interaction_type", ""))
+            summary = f"与{person}的关系发生了变化" + (f"（{label}）" if label else "")
             return (
                 ExperienceKind.relationship_changed,
-                f"与{person}的关系发生了变化（{payload.get('interaction_type', '')}）",
+                summary,
                 0.75,
                 {
-                    "person_id": str(payload.get("person_id", "")),
+                    "person_id": person_id,
+                    "name": person,
                     "relation_type": str(payload.get("relation_type", "")),
                     "interaction_type": str(payload.get("interaction_type", "")),
                     "fields": list(payload.get("fields", []) or []),
+                    # R-31: the verified fact this change was computed *from* — the
+                    # social layer passes it as causation, so a merge can be traced
+                    # instead of guessed ("is it proved?" replaced by "where from?").
+                    # Deliberately NOT copied: interaction_id. It is an *episode* key,
+                    # and adding it here would silently change which events merge.
+                    "derives_from_event_id": str(event.causation_id or ""),
                 },
             )
         if event.event_type is ET.SOCIAL_SPACE_CHANGED:

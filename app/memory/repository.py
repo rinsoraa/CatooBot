@@ -24,7 +24,8 @@ _INSERT_COLUMNS = (
     " confidence, use_count, created_at, updated_at, last_used_at,"
     " layer, summary, source, status, supersedes_id, conflicts_with_id,"
     " valid_from, valid_until, event_at, search_text,"
-    " character_id, provenance, dedupe_key"
+    " character_id, provenance, dedupe_key,"
+    " subject_key, predicate, object, polarity"
 )
 
 
@@ -82,6 +83,10 @@ class MemoryRepository:
                 memory.character_id,
                 json.dumps(memory.provenance, ensure_ascii=False),
                 memory.dedupe_key,
+                memory.subject_key,
+                memory.predicate,
+                memory.object,
+                memory.polarity,
             ),
         )
         row = await self._db.fetchone(
@@ -96,7 +101,8 @@ class MemoryRepository:
             """UPDATE memories SET category=?, content=?, content_hash=?, importance=?,
                    confidence=?, updated_at=?, layer=?, summary=?, source=?, status=?,
                    supersedes_id=?, conflicts_with_id=?, valid_from=?, valid_until=?,
-                   event_at=?, search_text=?, character_id=?, provenance=?, dedupe_key=?
+                   event_at=?, search_text=?, character_id=?, provenance=?, dedupe_key=?,
+                   subject_key=?, predicate=?, object=?, polarity=?
                WHERE id=?""",
             (
                 memory.category,
@@ -120,9 +126,28 @@ class MemoryRepository:
                 memory.character_id,
                 json.dumps(memory.provenance, ensure_ascii=False),
                 memory.dedupe_key,
+                memory.subject_key,
+                memory.predicate,
+                memory.object,
+                memory.polarity,
                 memory.id,
             ),
         )
+
+    async def by_conflict_key(
+        self, scope_key_value: str, subject_key: str, predicate: str
+    ) -> list[Memory]:
+        """Active rows with the **same subject+predicate in the same audience** (§15 r2).
+
+        受众由 ``scope_key`` 保证（不同受众永不合并）；这里只取同受众同主体同谓词的行，
+        由调用方按"型"（互斥/可叠加）与来源次序裁决。按 id 升序返回，调用方自己取最近一条。
+        """
+        rows = await self._db.fetchall(
+            "SELECT * FROM memories WHERE scope_key = ? AND status = 'active'"
+            " AND subject_key = ? AND predicate = ? ORDER BY id",
+            (scope_key_value, subject_key, predicate),
+        )
+        return [Memory.model_validate(dict(row)) for row in rows]
 
     async def set_status(self, memory_id: int, status: str) -> bool:
         """Status changes keep the row (spec v0.5 §10/§11)."""
@@ -189,13 +214,29 @@ class MemoryRepository:
         )
         return [Memory.model_validate(dict(row)) for row in rows]
 
-    async def find_same(self, scope_key: str, text: str) -> Memory | None:
-        """Exact-duplicate lookup within a scope (normalized content hash)."""
-        row = await self._db.fetchone(
-            "SELECT * FROM memories WHERE scope_key = ? AND content_hash = ? LIMIT 1",
+    async def find_same(
+        self, scope_key: str, text: str, *, origin: str | None = None
+    ) -> Memory | None:
+        """Exact-duplicate lookup within a scope (normalized content hash).
+
+        ``origin`` 给出时**按归属取**：同文可能已经有两行（本机受保护 / 普通 QQ），
+        先取一行再在外面过滤会漏掉"同归属那一行"，于是第三次写入又新建一条。
+        所以归属过滤放在这里，取全同文候选再挑归属一致的第一行。
+        """
+        rows = await self._db.fetchall(
+            "SELECT * FROM memories WHERE scope_key = ? AND content_hash = ?"
+            " ORDER BY id DESC LIMIT 20",
             (scope_key, content_hash(text)),
         )
-        return Memory.model_validate(dict(row)) if row else None
+        memories = [Memory.model_validate(dict(row)) for row in rows]
+        if origin is None:
+            return memories[0] if memories else None
+        for memory in memories:
+            provenance = getattr(memory, "provenance", None) or {}
+            tag = str(provenance.get("origin") or "") if isinstance(provenance, dict) else ""
+            if tag == origin:
+                return memory
+        return None
 
     async def candidates(
         self,

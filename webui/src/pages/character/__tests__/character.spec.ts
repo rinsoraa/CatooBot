@@ -178,6 +178,24 @@ function mergeState(request: MockRequest): CharacterState {
   return { ...makeState(), ...((request.body ?? {}) as CharacterState) }
 }
 
+function makeBibleStatus(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    path: 'C:\Example\Catoobot/config/character_bible.md',
+    relative_path: 'config/character_bible.md',
+    exists: true,
+    bytes: 20480,
+    sha256: 'a'.repeat(64),
+    mtime: 1_700_000_000,
+    compiled_version: 'bible-1dae9716f5a567e1',
+    compile_error: '',
+    running_version: 'bible-1dae9716f5a567e1',
+    reset_on_bible_change: true,
+    backup_dir: 'C:\Example\Catoobot/config/.bible-backups',
+    world_reset_warning: '版本变化可能触发世界重置（D19 fail-closed）',
+    ...overrides,
+  }
+}
+
 function makeHandler(
   characterReply?: (request: MockRequest) => MockReply,
   patchReply?: (request: MockRequest) => MockReply,
@@ -198,6 +216,10 @@ function makeHandler(
     if (request.path === '/api/v1/world' && request.method === 'GET') return ok(makeWorld())
     if (request.path === '/api/v1/overview' && request.method === 'GET') return ok(makeOverview())
     if (request.path === '/api/v1/runtime' && request.method === 'GET') return ok(RUNTIME)
+    // V35-04 gate C：人设档案卡片的只读状态
+    if (request.path === '/api/v1/persona/bible' && request.method === 'GET') {
+      return ok(makeBibleStatus())
+    }
     return fail(404, 'not_found', `未模拟 ${request.method} ${request.path}`)
   }
 }
@@ -258,6 +280,39 @@ describe('Character 页', () => {
     expect(wrapper.get('[data-test="character-state-energy"]').text()).toBe('50%')
     expect(wrapper.get('[data-test="character-state-activity"]').text()).toBe('看书')
     expect(wrapper.get('[data-test="character-state-current_focus"]').text()).toBe('—')
+  })
+
+  it('身份区只读并标出来源；补充区仍可编辑', async () => {
+    const { wrapper } = await mountCharacter()
+
+    // V35-04 D25 / Owner：档案是唯一权威，身份字段不可在这里改
+    expect(wrapper.get('[data-test="persona-group-identity"]').attributes('data-readonly')).toBe(
+      'true',
+    )
+    expect(wrapper.get('[data-test="persona-identity-authority-note"]').text()).toContain(
+      'config/character_bible.md',
+    )
+    for (const key of ['name', 'nickname', 'age', 'birthday', 'gender', 'occupation', 'location']) {
+      expect(
+        wrapper.get(`[data-test="persona-identity-${key}"] input`).attributes('readonly'),
+      ).toBeDefined()
+      expect(wrapper.get(`[data-test="persona-identity-source-${key}"]`).text()).toContain('来自')
+    }
+    expect(
+      wrapper.get('[data-test="persona-identity-background"] textarea').attributes('readonly'),
+    ).toBeDefined()
+    expect(
+      wrapper.get('[data-test="persona-identity-source-background"]').text(),
+    ).toContain('拼接')
+    // 推导字段必须写清推导链，否则用户会以为改“生活状态”不该影响“职业”
+    expect(wrapper.get('[data-test="persona-identity-source-occupation"]').text()).toContain(
+      '推导',
+    )
+
+    // 补充区（性格/风格/规则）不受影响，仍然可编辑
+    expect(
+      wrapper.get('[data-test="persona-personality-traits"] textarea').attributes('readonly'),
+    ).toBeUndefined()
   })
 
   it('人设编辑区为身份 / 性格 / 说话风格 / 行为规则 / System Prompt 渲染可编辑输入', async () => {
@@ -473,6 +528,9 @@ describe('Character 页 · 角色数据导入导出', () => {
       if (request.path === '/api/v1/world' && request.method === 'GET') return ok(makeWorld())
       if (request.path === '/api/v1/overview' && request.method === 'GET') return ok(makeOverview())
       if (request.path === '/api/v1/runtime' && request.method === 'GET') return ok(RUNTIME)
+      if (request.path === '/api/v1/persona/bible' && request.method === 'GET') {
+        return ok(makeBibleStatus())  // V35-04 gate C：档案卡片挂载即读状态
+      }
       if (request.path === '/api/v1/character/export' && request.method === 'GET') {
         return options.exportReply ?? ok(DOCUMENT)
       }
@@ -626,5 +684,85 @@ describe('Character 页 · 角色数据导入导出', () => {
     expect(wrapper.get('[data-test="import-error"]').text()).toContain('导入需要 document 对象')
     expect(wrapper.find('[data-test="import-preview-result"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="import-confirm"]').exists()).toBe(false)
+  })
+})
+
+describe('人设档案卡片（V35-04 gate C：看状态 / 校验 / 一键应用）', () => {
+  function bibleHandler(
+    options: { status?: Record<string, unknown>; validate?: MockReply } = {},
+  ): (request: MockRequest) => MockReply {
+    return (request) => {
+      if (request.path === '/api/v1/character' && request.method === 'GET') return ok(makeCharacter())
+      if (request.path === '/api/v1/character/state' && request.method === 'GET') return ok(makeState())
+      if (request.path === '/api/v1/world' && request.method === 'GET') return ok(makeWorld())
+      if (request.path === '/api/v1/overview' && request.method === 'GET') return ok(makeOverview())
+      if (request.path === '/api/v1/runtime' && request.method === 'GET') return ok(RUNTIME)
+      if (request.path === '/api/v1/persona/bible' && request.method === 'GET') {
+        return ok(makeBibleStatus(options.status))
+      }
+      if (request.path === '/api/v1/persona/bible/validate' && request.method === 'POST') {
+        return (
+          options.validate ??
+          ok({
+            ok: true,
+            path: 'C:\Example\Catoobot/config/character_bible.md',
+            bytes: 20480,
+            sha256: 'b'.repeat(64),
+            compiled_version: 'bible-new',
+            running_version: 'bible-1dae9716f5a567e1',
+            error: '',
+            version_changed_since_start: true,
+            world_reset_required: true,
+            world_reset_warning: '版本变化可能触发世界重置',
+            backup_dir: 'C:\Example\Catoobot/config/.bible-backups',
+          })
+        )
+      }
+      if (request.path === '/api/v1/persona/bible/apply' && request.method === 'POST') {
+        return ok({
+          applied: true,
+          path: 'C:\Example\Catoobot/config/character_bible.md',
+          backup_path: 'C:\Example\Catoobot/config/.bible-backups/character_bible-20261102.md',
+          backup_sha256: 'c'.repeat(64),
+          old_version: 'bible-1dae9716f5a567e1',
+          new_version: 'bible-new',
+          version_changed: true,
+          persona_name: '罐头',
+          world_reset_required: true,
+          world_reset_warning: '版本变化可能触发世界重置',
+          note: '已应用',
+        })
+      }
+      return fail(404, 'not_found', `未模拟 ${request.method} ${request.path}`)
+    }
+  }
+
+  it('显示档案路径 / 大小 / mtime / 编译版本，并把「可能重置世界」写进卡片', async () => {
+    const { wrapper } = await mountCharacter(bibleHandler())
+    expect(wrapper.find('[data-test="persona-bible-card"]').exists()).toBe(true)
+    expect(wrapper.get('[data-test="persona-bible-path"]').text()).toContain('character_bible.md')
+    expect(wrapper.get('[data-test="persona-bible-bytes"]').text()).toBe('20.0 KB')
+    expect(wrapper.get('[data-test="persona-bible-mtime"]').text()).not.toBe('-')
+    expect(wrapper.get('[data-test="persona-bible-version"]').text()).toBe('bible-1dae9716f5a567e1')
+    expect(wrapper.get('[data-test="persona-bible-backup-dir"]').text()).toContain('.bible-backups')
+    // D19 fail-closed 必须对操作者可见
+    expect(wrapper.get('[data-test="persona-bible-reset-warning"]').text()).toContain('重置')
+  })
+
+  it('编译校验走 /persona/bible/validate 并把结果显示出来', async () => {
+    const { wrapper, calls } = await mountCharacter(bibleHandler())
+    await wrapper.get('[data-test="persona-bible-validate"]').trigger('click')
+    await flushAll()
+    expect(calls.filter((call) => call.path === '/api/v1/persona/bible/validate')).toHaveLength(1)
+    expect(wrapper.get('[data-test="persona-bible-check"]').text()).toContain('通过')
+  })
+
+  it('一键应用必须先出确认弹窗，弹窗里带重置提示与备份目录；未确认不发请求', async () => {
+    const { wrapper, calls } = await mountCharacter(bibleHandler())
+    await wrapper.get('[data-test="persona-bible-apply"]').trigger('click')
+    await flushAll()
+    expect(calls.filter((call) => call.path === '/api/v1/persona/bible/apply')).toHaveLength(0)
+    expect(document.body.textContent ?? '').toContain('可能触发世界重置')
+    expect(document.body.textContent ?? '').toContain('.bible-backups')
   })
 })

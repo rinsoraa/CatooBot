@@ -511,7 +511,14 @@ class SandboxRoutes(WebContext):
             sandbox.phase = sandbox.phase.__class__.running
             result = {"ok": True, "phase": sandbox.phase.value}
         elif action == "reset" and lifecycle is not None:
-            result = await lifecycle.reset_character(confirm=bool(payload.get("confirm")))
+            # D26：在线路径**不可能**成功（生命周期管理器只接受离线维护），所以这里把
+            # 原因翻成人话并给出正确做法；裸原因码只保留在 reason 字段里给程序用。
+            raw = await lifecycle.reset_character(confirm=bool(payload.get("confirm")))
+            result = dict(raw)
+            if not raw.get("ok"):
+                from app.maintenance.user_text import reset_failure_payload
+
+                result.update(reset_failure_payload(str(raw.get("reason") or "")))
         elif action == "reinitialize":
             await sandbox.reinitialize()
             result = {"ok": True}

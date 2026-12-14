@@ -116,8 +116,14 @@ class TestStartupSweepTrip:
 
             # home → dessert_shop → convenience_store → home (any later move
             # belongs to whatever she does after the trip closed)
+            #
+            # 契约更新（C.4）：V35-04 G8 加入"出户玄关过渡"后，序列首项可能是
+            # ``entrance`` —— 那是**过渡标记**（走到门口），不是行程的语义步骤。
+            # 这里只把过渡标记剔掉，再按原严格度断言停靠顺序：
+            # dessert_shop → convenience_store → apartment，一间不少也不多。
             moved = [event.target_entity_id for event in runtime.events.of_type(ET.ENTITY_MOVED)]
-            assert moved[:3] == ["dessert_shop", "convenience_store", "apartment"]
+            semantic_stops = [target for target in moved if target != "entrance"]
+            assert semantic_stops[:3] == ["dessert_shop", "convenience_store", "apartment"], moved
 
             # both purchase actions really ran, with their canonical effects
             rows = await db.fetchall(

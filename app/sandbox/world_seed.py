@@ -19,7 +19,11 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from app.sandbox.action_templates import ACTION_TEMPLATES, resolve_action_template
+from app.sandbox.action_templates import (
+    ACTION_TEMPLATES,
+    resolve_action_template,
+    templates_requiring_mode,
+)
 from app.sandbox.bible import CharacterBible
 from app.sandbox.definition import (
     CharacterDefinition,
@@ -65,6 +69,9 @@ class ResolvedObject(BaseModel):
     inventory_key: str = ""
     interactions: list[str] = Field(default_factory=list)
     state: dict[str, Any] = Field(default_factory=dict)
+    #: V35-03 D20: per-field domains for ``state`` (system catalogue data, so a
+    #: bounded field like the trash bag's fill ratio can never drift out of range).
+    state_bounds: dict[str, list[float]] = Field(default_factory=dict)
     tags: list[str] = Field(default_factory=list)
 
 
@@ -90,6 +97,10 @@ class CharacterWorldSeed(BaseModel):
     need_labels: dict[str, str] = Field(default_factory=dict)
     #: names the character treats as her core friends (from the bible)
     core_friend_names: list[str] = Field(default_factory=list)
+    #: V35-03: conventional modes this world cannot enter, and the catalogue
+    #: actions they cost (``[{"mode": "deep_night", "unowned_actions": [...]}]``).
+    #: Reported in the coverage report — a smaller world is never a silent one.
+    mode_gaps: list[dict[str, Any]] = Field(default_factory=list)
 
     # ------------------------------------------------------------- export
 
@@ -148,7 +159,17 @@ class CharacterWorldSeed(BaseModel):
         return {
             "levels": levels,
             "chain_samples": samples,
-            "unresolved": list(bible.unresolved),
+            # V35-03: rows for what this world cannot do, with the reason — the
+            # guardrail against a silently smaller action catalogue.
+            "mode_gaps": [dict(gap) for gap in self.mode_gaps],
+            "unresolved": [
+                *bible.unresolved,
+                *(
+                    f"模式{gap.get('mode')}未在本档案声明 → 未拥有动作："
+                    + "、".join(gap.get("unowned_actions") or [])
+                    for gap in self.mode_gaps
+                ),
+            ],
             "conflicts": list(bible.conflicts),
         }
 
@@ -235,7 +256,28 @@ def build_world_seed(
         anchors=dict(definition.anchors),
         need_labels=need_labels,
         core_friend_names=[rel.name for rel in definition.relationships if rel.core and rel.name],
+        mode_gaps=_mode_gaps(definition),
     )
+
+
+def _mode_gaps(definition: CharacterDefinition) -> list[dict[str, Any]]:
+    """Modes the catalogue uses that this world cannot enter, with what they cost.
+
+    V35-03 guardrail: when a character bible does not declare a conventional mode
+    (a user's own character may only have 宅家/外出), the bound templates are not
+    owned. That is legitimate — but it must be *visible*, never a silently smaller
+    world: the seed carries the gap and ``coverage_report`` lists it.
+    """
+    missing = [str(mode) for mode in definition.mode_binding.get("unavailable", [])]
+    gaps: list[dict[str, Any]] = []
+    for mode_id in missing:
+        unowned = [
+            template_id
+            for template_id in templates_requiring_mode(mode_id)
+            if template_id not in definition.action_ownership
+        ]
+        gaps.append({"mode": mode_id, "unowned_actions": unowned})
+    return gaps
 
 
 def _home_space(spaces: list[SpaceSeedDefinition]) -> str:
@@ -333,6 +375,9 @@ _OBJECT_TEMPLATES: dict[str, dict[str, Any]] = {
         "kind": "container",
         "interactions": ["fill", "take_out"],
         "state": {"level": 0.25},
+        # V35-03 D20: the bag is a 0..1 fill ratio. Emptying it can only reach
+        # "empty", never negative — 扔垃圾 (-1.0) used to overdraw it every time.
+        "state_bounds": {"level": [0.0, 1.0]},
         "role_tags": ["垃圾", "垃圾袋", "扔垃圾", "家务"],
     },
     "cat_food_bowl": {
@@ -392,6 +437,10 @@ def _resolve_object(
         inventory_key=inventory_key,
         interactions=list(template.get("interactions", [])),
         state=dict(template.get("state", {})),
+        state_bounds={
+            str(field): [float(low), float(high)]
+            for field, (low, high) in (template.get("state_bounds") or {}).items()
+        },
         tags=tags,
     )
 

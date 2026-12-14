@@ -451,17 +451,23 @@ class DecisionCoordinator:
             return None
         memories = await self._memory_lines()
         prompt = self._build_prompt(request, executable, memories)
+        self.llm_calls += 1
         chat_request = AIRequest(
             messages=[ChatMessage.user(prompt)],
             temperature=0.1,
-            metadata={"purpose": "sandbox_decision"},
+            metadata={
+                "purpose": "sandbox_decision",
+                # R-21a：意图裁定同样没有外部受众/回合，是规则允许的空白，必须具名。
+                "audience_scope_absent_reason": "no_audience_context",
+                "trace_id_absent_reason": "scheduler_without_turn",
+                "job_id": f"sandbox_decision:{self.llm_calls}",
+            },
             # 300 会被推理打满 → 空 JSON → 静默退化为规则（2026-10-05 复盘：给推理留位）
             max_tokens=800,
         )
         model = str(getattr(rt.config, "decision_model", "") or "")
         if model:
             chat_request = chat_request.with_model(model)
-        self.llm_calls += 1
         try:
             response = await engine.chat(chat_request)
         except Exception:  # noqa: BLE001 - the sandbox must keep running (§28)

@@ -20,6 +20,7 @@ existing SandboxEventRecord/store path.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import time
 import uuid
@@ -31,6 +32,15 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger("CatooBot.Sandbox.Events")
+
+
+def _content_digest(text: str) -> str:
+    """R-28：按内容摘要记住已删除的原话切片（只留 8 位，不可逆）。"""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
+
+
+def _purged_marker(text: str) -> str:
+    return f"[purged:{len(text)}:{_content_digest(text)}]"
 
 
 class SandboxEventType(str, Enum):  # noqa: UP042 - pydantic-friendly str enum
@@ -86,6 +96,9 @@ class SandboxEventType(str, Enum):  # noqa: UP042 - pydantic-friendly str enum
     COMMITMENT_FULFILLED = "commitment_fulfilled"
     COMMITMENT_CANCELLED = "commitment_cancelled"
     COMMITMENT_BROKEN = "commitment_broken"
+    #: R-30: an accepted invitation that can never be honoured is *recorded*, never
+    #: silently dropped — dropping it is how "she agreed to something" disappears.
+    INVITATION_EXPIRED = "invitation_expired"
     # conversational response runtime (Phase 12 §33) — trace only, no revisions
     CONVERSATION_RESPONSE_PROPOSED = "conversation_response_proposed"
     CONVERSATION_RESPONSE_EMITTED = "conversation_response_emitted"
@@ -155,6 +168,9 @@ class EventBus:
         self._clock = clock
         self._handlers: list[Handler] = []
         self._history: deque[SandboxEvent] = deque(maxlen=history_size)
+        #: R-28：已删除消息的事件 id → 脱敏标记；用来挡住"同一条重投复活"。
+        self._purged_ids: dict[str, str] = {}
+        self._history_size = int(history_size)
         self._depth = 0
         self._root: SandboxEvent | None = None  # correlation root of the live chain
         self._max_depth = max_depth
@@ -169,6 +185,46 @@ class EventBus:
     def subscribe(self, handler: Handler) -> None:
         """Register a synchronous handler; exceptions never break the bus."""
         self._handlers.append(handler)
+
+    # ----------------------------------------------------------------- R-28
+
+    def purge_payload_content(self, value: str, *, source_event_id: str) -> int:
+        """R-28：把某条已删消息的事件 payload 里的原话切片换成脱敏标记。
+
+        为什么不能只清库：这条 80 字原话切片随事件 payload 驻留进程内存
+        （``_history``），``snapshot()`` 能原样吐出，重启才消。删除一条消息后它必须一起消失。
+
+        **定位只按 ``payload["source_event_id"]``**（QQ 侧是 ``qq_<message_id>``）——
+        不做文本前缀/内容批量匹配，避免又一次"撞车多清"。
+        只改命中事件的 ``payload["content"]``，**事件本身、条数、顺序、其余键一概不动**；
+        命中过的 id 记下来，同一条消息再次投递时不许把原话写回来。返回脱敏条数。
+        """
+        key = str(source_event_id or "")
+        if not key:
+            return 0
+        text = str(value or "")
+        marker = _purged_marker(text) if text else "[purged]"
+        removed = 0
+        for event in self._history:
+            payload = event.payload
+            if not isinstance(payload, dict) or str(payload.get("source_event_id") or "") != key:
+                continue
+            if "content" not in payload:
+                continue
+            payload["content"] = marker
+            removed += 1
+        self._purged_ids[key] = marker
+        while len(self._purged_ids) > self._history_size * 2:
+            self._purged_ids.pop(next(iter(self._purged_ids)))
+        if removed:
+            self._log.info(
+                "[Sandbox.Events] purged %d payload content(s) id=%s (R-28)", removed, key
+            )
+        return removed
+
+    def purged_content_count(self) -> int:
+        """How many distinct purged events this process remembers (R-28 diagnostics)."""
+        return len(self._purged_ids)
 
     def publish(
         self,
@@ -195,6 +251,14 @@ class EventBus:
         )
         if not event.correlation_id:
             event.correlation_id = event.event_id  # chain root
+        # R-28：已删除消息的原话切片不许随重投复活（按 source_event_id 认，不按文本）
+        source_event_id = (
+            event.payload.get("source_event_id") if isinstance(event.payload, dict) else None
+        )
+        if isinstance(source_event_id, str) and source_event_id:
+            marker = self._purged_ids.get(source_event_id)
+            if marker and "content" in event.payload:
+                event.payload["content"] = marker
         # §15: bounds — depth guard for recursion, chain guard for loops
         if self._depth >= self._max_depth:
             self._drop(event, "max_depth")

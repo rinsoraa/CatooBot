@@ -115,9 +115,26 @@ class ToolRuntime:
         )
 
         settings = {name: cfg.settings for name, cfg in self.config.configs.items()}
-        builders = (
+        #: Which plugin each builtin is *attributed* to for the WebUI (V35-08 片 1).
+        #: Attribution is declared here, explicitly, per builder — never inferred
+        #: from a tool name prefix. Ownership for release stays "builtin" (see
+        #: ToolRegistry.register): stopping the minecraft plugin must not delete
+        #: these 24 builtins.
+        minecraft_plugin_id = "bot.catoo.minecraft"
+        system_builders = (
             ("time", lambda: TimeTool()),
             ("calculator", lambda: CalculatorTool()),
+            ("query_image_memory", lambda: QueryImageMemoryTool()),
+            (
+                "weather",
+                lambda: WeatherTool(settings.get("weather", {}), self.credentials),
+            ),
+            (
+                "web_search",
+                lambda: WebSearchTool(settings.get("web_search", {}), self.credentials),
+            ),
+        )
+        minecraft_builders = (
             # Phase 3E：Minecraft 感知与行动的正式 LLM Tool 面（§二）
             ("minecraft_world", lambda: MinecraftWorldTool()),
             ("minecraft_chat", lambda: MinecraftChatTool()),
@@ -151,21 +168,20 @@ class ToolRuntime:
             ("minecraft_find_blocks", lambda: MinecraftFindBlocksTool()),
             ("minecraft_pickup_item", lambda: MinecraftPickupItemTool()),
             ("minecraft_craft", lambda: MinecraftCraftTool()),
-            ("query_image_memory", lambda: QueryImageMemoryTool()),
-            (
-                "weather",
-                lambda: WeatherTool(settings.get("weather", {}), self.credentials),
-            ),
-            (
-                "web_search",
-                lambda: WebSearchTool(settings.get("web_search", {}), self.credentials),
-            ),
         )
-        for name, build in builders:
-            try:
-                self.registry.register(build())
-            except Exception:  # noqa: BLE001 - isolate per-tool failures
-                self._log.exception("[Tool] builtin '%s' could not be registered", name)
+        for plugin_id, builders in (
+            ("system", system_builders),
+            (minecraft_plugin_id, minecraft_builders),
+        ):
+            for name, build in builders:
+                try:
+                    tool = build()
+                    # Attribution is declared here; ownership stays "builtin"
+                    # so releasing a plugin never deletes these tools.
+                    tool.metadata.plugin = plugin_id
+                    self.registry.register(tool)
+                except Exception:  # noqa: BLE001 - isolate per-tool failures
+                    self._log.exception("[Tool] builtin '%s' could not be registered", name)
         self._project_minecraft_risks()
 
     def _project_minecraft_risks(self) -> None:
